@@ -166,20 +166,18 @@ async function fetchCurrencyData() {
   }
 }
 
-// --- 4. Fetch 3D Data with Retry (Draw Day ဖြစ်ပါက ၅ မိနစ်ခြား ၇ ခါ စောင့်ယူမည်) ---
+// --- 4. Fetch 3D Data with Retry (span ရက်စွဲနဲ့ next_new_day တိုက်စစ် + ၅ မိနစ်ခြား ၇ ခါ) ---
 async function fetch3DDataWithRetry() {
   const todayStr = getMyanmarDate();
   const nextDrawDate = await kvGet("NEXT_3D_DRAW_DATE");
   const existingRaw = await kvGet("ALL_MARKET_DATA");
   const existingData = existingRaw ? JSON.parse(existingRaw) : {};
 
-  const targetDrawISO =
-    nextDrawDate ||
-    (existingData.three_d?.next_new_day ? parseDrawDateToISO(existingData.three_d.next_new_day) : null);
+  const expectedDrawRaw = existingData.three_d?.next_new_day || nextDrawDate || null;
+  const expectedDrawISO = expectedDrawRaw ? parseDrawDateToISO(expectedDrawRaw) : null;
 
-  // Draw day (next new day) မဟုတ်တဲ့ ရက်တွေမှာ ချက်ချင်း skip
-  if (targetDrawISO && targetDrawISO !== todayStr) {
-    console.log(`Skipping 3D: Today (${todayStr}) is not draw day (${targetDrawISO}).`);
+  if (expectedDrawISO && expectedDrawISO !== todayStr) {
+    console.log(`Skipping 3D: Today (${todayStr}) is not draw day (${expectedDrawISO}).`);
     return null;
   }
 
@@ -200,6 +198,17 @@ async function fetch3DDataWithRetry() {
         .trim();
       const latest3D = /^\d{3}$/.test(rawLatest) ? rawLatest : null;
 
+      // <div class="mt-3 flex items-center justify-center gap-2 text-xs text-ink-muted">...<span>Dec 1, 2026</span>...</div>
+      const heroDateText = $("div.mt-3.flex.items-center.justify-center.gap-2.text-xs.text-ink-muted span")
+        .filter((_, el) => {
+          const txt = $(el).text().trim();
+          return Boolean(txt) && txt !== "·";
+        })
+        .first()
+        .text()
+        .trim() || null;
+      const heroDateISO = heroDateText ? parseDrawDateToISO(heroDateText) : null;
+
       const history3D = [];
       $('a[href^="/en/3d/20"]').each((_, el) => {
         const href = $(el).attr("href") || "";
@@ -219,12 +228,13 @@ async function fetch3DDataWithRetry() {
       }
 
       const isInitialEmpty = !existingData.three_d || !existingData.three_d.next_new_day;
-      const isTodayPublished = history3D.some((item) => item.isoDate === todayStr);
+      const isDateMatched = Boolean(expectedDrawISO && heroDateISO && heroDateISO === expectedDrawISO);
       const hasValidLatest = Boolean(latest3D);
 
-      // Data ရပြီဆိုရင် နောက်ထပ် retry တွေကို ကျော်ပြီး ချက်ချင်း return ပြန်မယ်
-      if (hasValidLatest && (isInitialEmpty || isTodayPublished)) {
-        console.log(`3D Data ready on attempt ${attempt}/${maxAttempts}: latest=${latest3D}. Skipping remaining retries.`);
+      if (hasValidLatest && (isInitialEmpty || isDateMatched)) {
+        console.log(
+          `3D Data confirmed on attempt ${attempt}/${maxAttempts}: latest=${latest3D}, heroDate=${heroDateText}. Skipping remaining retries.`
+        );
         if (nextDrawISO && nextDrawISO !== todayStr) {
           await kvPut("NEXT_3D_DRAW_DATE", nextDrawISO);
         }
@@ -236,7 +246,7 @@ async function fetch3DDataWithRetry() {
       }
 
       console.log(
-        `Attempt ${attempt}/${maxAttempts}: 3D data not ready yet (latest=${latest3D || "N/A"}). Waiting 5m...`
+        `Attempt ${attempt}/${maxAttempts}: Not confirmed yet (latest=${latest3D || "N/A"}, heroDate=${heroDateText || "N/A"}, expected=${expectedDrawRaw || "N/A"}). Waiting 5m...`
       );
     } catch (e) {
       console.error(`3D Attempt ${attempt}/${maxAttempts} error:`, e.message);
@@ -247,7 +257,7 @@ async function fetch3DDataWithRetry() {
     }
   }
 
-  console.log("3D Data not obtained after 7 attempts.");
+  console.log("3D Data not confirmed after 7 attempts.");
   return null;
 }
 
