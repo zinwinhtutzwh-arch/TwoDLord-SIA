@@ -70,16 +70,63 @@ async function fetchText(url) {
   return res.text();
 }
 
+function escapeHtmlText(str) {
+  return String(str)
+    .replace(/&/g, "&")
+    .replace(/</g, "<")
+    .replace(/>/g, ">");
+}
+
 function formatHtmlCardForTelegram(rawHtml) {
   if (!isValidValue(rawHtml)) return null;
-  const cleaned = String(rawHtml)
-    .replace(/<style[\s\S]*?<\/style>/gi, "")
+
+  let text = String(rawHtml);
+
+  // Remove <script> and <style> blocks completely (including minified JS code)
+  text = text
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "");
+
+  // If it looks like raw JS code rather than card text/HTML, reject it
+  if (/\bfunction\s*\(|\bconst\s+|\blet\s+|\bvar\s+|=>\s*\{/.test(text) && !/<[a-z][\s\S]*>/i.test(text)) {
+    return null;
+  }
+
+  // Convert line breaks and block tags into newlines
+  text = text
     .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(p|div|tr|li|h[1-6])>/gi, "\n")
-    .replace(/<(?!\/?(b|strong|i|em|code|pre|u|s|a)\b)[^>]+>/gi, "")
+    .replace(/<\/(p|div|tr|li|h[1-6]|section|article)>/gi, "\n")
+    .replace(/<td[^>]*>/gi, "")
+    .replace(/<\/td>/gi, " | ");
+
+  // Temporarily protect allowed Telegram HTML tags
+  const allowedTags = [];
+  text = text.replace(/<\/?(b|strong|i|em|code|pre|u|s)\b[^>]*>/gi, (match) => {
+    const tagName = match.replace(/^<\/?|[\s/>].*$/g, "").toLowerCase();
+    const isClosing = /^<\//.test(match);
+    const cleanTag = isClosing ? `</${tagName}>` : `<${tagName}>`;
+    const token = `@@TG_TAG_${allowedTags.length}@@`;
+    allowedTags.push(cleanTag);
+    return token;
+  });
+
+  // Strip any remaining HTML tags, then escape stray < or > so Telegram never chokes
+  text = text.replace(/<[^>]*>/g, "");
+  text = escapeHtmlText(text);
+
+  // Restore allowed Telegram tags
+  allowedTags.forEach((tag, idx) => {
+    text = text.replace(`@@TG_TAG_${idx}@@`, tag);
+  });
+
+  // Clean up extra blank lines and pipe spacing
+  text = text
+    .replace(/[ \t]+\|/g, " |")
+    .replace(/\|\s*\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
-  return isValidValue(cleaned) ? cleaned : null;
+
+  return isValidValue(text) ? text : null;
 }
 
 function withOptionalFooter(body) {
