@@ -15,6 +15,7 @@ const STATE_FILE = path.resolve(process.env.STATE_FILE || "state/sent_slots.json
 const FORCE_SEND = process.argv.includes("--force") || String(process.env.FORCE_SEND || "").toLowerCase() === "true";
 
 const VALID_SLOTS = ["09:35", "12:03", "14:05", "16:32", "18:00"];
+const CLEANUP_SLOT = "09:35";
 const TELEGRAM_MAX_LEN = 4000;
 
 const MONTH_MAP = {
@@ -263,11 +264,38 @@ function readSentSlots(filePath) {
   }
 }
 
-function writeSentSlot(filePath, key) {
+function saveSentSlots(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const data = readSentSlots(filePath);
-  data[key] = new Date().toISOString();
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + "\n", "utf8");
+}
+
+function cleanupStaleSentSlots(filePath, todayStr) {
+  const current = readSentSlots(filePath);
+  const kept = {};
+  let removedCount = 0;
+
+  for (const [key, val] of Object.entries(current)) {
+    if (key.startsWith(`${todayStr}_`)) {
+      kept[key] = val;
+    } else {
+      removedCount++;
+    }
+  }
+
+  if (removedCount > 0 || !fs.existsSync(filePath)) {
+    saveSentSlots(filePath, kept);
+    console.log(`[CLEANUP] Removed ${removedCount} stale sent slot(s) for dates other than ${todayStr}.`);
+  } else {
+    console.log(`[CLEANUP] No stale sent slots to remove for ${todayStr}.`);
+  }
+
+  return kept;
+}
+
+function writeSentSlot(filePath, key, baseData = null) {
+  const data = baseData && typeof baseData === "object" ? { ...baseData } : readSentSlots(filePath);
+  data[key] = new Date().toISOString();
+  saveSentSlots(filePath, data);
 }
 
 async function fetchJson(url) {
@@ -492,7 +520,11 @@ async function run() {
   const dateStr = getYangonDateString(nowObj);
   const lockKey = `${dateStr}_${slot}`;
 
-  const sentSlots = readSentSlots(STATE_FILE);
+  let sentSlots = readSentSlots(STATE_FILE);
+  if (slot === CLEANUP_SLOT) {
+    sentSlots = cleanupStaleSentSlots(STATE_FILE, dateStr);
+  }
+
   if (sentSlots[lockKey] && !FORCE_SEND) {
     console.log(`[SKIP] Already sent ${lockKey}`);
     return;
@@ -513,7 +545,7 @@ async function run() {
   }
 
   await postToTelegram(message);
-  writeSentSlot(STATE_FILE, lockKey);
+  writeSentSlot(STATE_FILE, lockKey, sentSlots);
   console.log(`[DONE] Sent and recorded ${lockKey}`);
 }
 
