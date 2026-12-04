@@ -8,10 +8,11 @@ const SHEET_DOGET_URL = process.env.SHEET_DOGET_URL || "";
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID || "";
-const APP_DOWNLOAD_URL = (process.env.APP_DOWNLOAD_URL || "").trim(); // Set later when ready
+const APP_DOWNLOAD_URL = (process.env.APP_DOWNLOAD_URL || "").trim();
 const STATE_FILE = path.resolve(process.env.STATE_FILE || "state/sent_slots.json");
 
 const VALID_SLOTS = ["09:35", "12:03", "14:05", "16:32", "18:00"];
+const TELEGRAM_MAX_LEN = 4000;
 
 // --- Helpers ---
 function isValidValue(val) {
@@ -31,7 +32,7 @@ function getYangonDateString() {
     year: "numeric",
     month: "2-digit",
     day: "2-digit"
-  }).format(new Date()); // YYYY-MM-DD
+  }).format(new Date());
 }
 
 function resolveSlot() {
@@ -81,22 +82,14 @@ function formatHtmlCardForTelegram(rawHtml) {
   if (!isValidValue(rawHtml)) return null;
 
   const text = String(rawHtml);
-
-  // Extract script content before removing <script> tags in case data is rendered via JS
   const scriptMatches = [...text.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]);
 
-  // Remove <script> and <style> blocks for HTML parsing
   let htmlOnly = text
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "\n")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "\n");
-
-  // Convert line breaks and containers to newlines
-  htmlOnly = htmlOnly
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "\n")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(p|div|tr|li|h[1-6]|section|article|button|span|label)>/gi, "\n")
-    .replace(/<[^>]+>/g, " ");
-
-  htmlOnly = htmlOnly
+    .replace(/<[^>]+>/g, " ")
     .replace(/ /gi, " ")
     .replace(/&/gi, "&")
     .replace(/</gi, "<")
@@ -109,12 +102,17 @@ function formatHtmlCardForTelegram(rawHtml) {
     .map((l) => l.replace(/\s+/g, " ").trim())
     .filter((l) => l.length > 0 && !/^(function|const|let|var|if|else|return)\b/.test(l));
 
-  // If HTML body had visible card text, format it cleanly
-  if (lines.length >= 2) {
-    return lines.map((line) => escapeHtmlText(line)).join("\n");
+  // Focus on SIA Market Analysis lines if present, keeping output concise
+  const focusLines = lines.filter((l) =>
+    /SIA MARKET ANALYSIS|ရက်စွဲ|Set-Index|Secondary Set-Index|Set Top|SetIndex Brake|မှန်နှုန်း/i.test(l)
+  );
+
+  const chosenLines = focusLines.length >= 2 ? focusLines : lines.slice(0, 25);
+
+  if (chosenLines.length >= 2) {
+    return chosenLines.map((line) => escapeHtmlText(line)).join("\n");
   }
 
-  // Fallback: if card values are inside JS/script variables or strings, pull key lines
   const combinedScripts = scriptMatches.join("\n");
   const extracted = [];
   const patterns = [
@@ -134,6 +132,11 @@ function formatHtmlCardForTelegram(rawHtml) {
   }
 
   return extracted.length > 0 ? extracted.join("\n") : null;
+}
+
+function fitTelegramLimit(msg) {
+  if (msg.length <= TELEGRAM_MAX_LEN) return msg;
+  return `${msg.slice(0, TELEGRAM_MAX_LEN - 20).trim()}\n\n...(truncated)`;
 }
 
 function withOptionalFooter(body) {
@@ -211,13 +214,14 @@ async function postToTelegram(text) {
     throw new Error("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID environment variable");
   }
 
+  const safeText = fitTelegramLimit(text);
   const endpoint = `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`;
   const res = await fetch(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       chat_id: CHAT_ID,
-      text,
+      text: safeText,
       parse_mode: "HTML",
       disable_web_page_preview: true
     })
