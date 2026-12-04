@@ -66,7 +66,7 @@ async function fetchJson(url) {
 }
 
 async function fetchText(url) {
-  const res = await fetch(url);
+  const res = await fetch(url, { redirect: "follow" });
   if (!res.ok) throw new Error(`HTTP ${res.status} from ${url}`);
   return res.text();
 }
@@ -78,60 +78,73 @@ function escapeHtmlText(str) {
     .replace(/>/g, ">");
 }
 
-function formatHtmlCardForTelegram(rawHtml) {
-  if (!isValidValue(rawHtml)) return null;
+function extractAndUnescapePayload(raw) {
+  let str = String(raw);
 
-  const text = String(rawHtml);
-  const scriptMatches = [...text.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]);
+  const startMarker = '"userHtml"';
+  const endMarker = '"ncc"';
+  const startIdx = str.indexOf(startMarker);
 
-  let htmlOnly = text
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "\n")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "\n")
+  if (startIdx !== -1) {
+    let slice = str.slice(startIdx + startMarker.length);
+    const endIdx = slice.indexOf(endMarker);
+    if (endIdx !== -1) {
+      slice = slice.slice(0, endIdx);
+    }
+    slice = slice.replace(/^\s*:\s*"?/, "").replace(/"?\s*,?\s*$/, "");
+    str = slice;
+  }
+
+  return str
+    .replace(/\\\\\//g, "/")
+    .replace(/\\\/\//g, "/")
+    .replace(/\\\//g, "/")
+    .replace(/\\\\"/g, '"')
+    .replace(/\\"/g, '"')
+    .replace(/\\x3c/gi, "<")
+    .replace(/\\x3e/gi, ">")
+    .replace(/\\x3d/gi, "=")
+    .replace(/\\x22/gi, '"')
+    .replace(/\\n/g, "\n")
+    .replace(/\\r/g, "")
+    .replace(/\\t/g, " ");
+}
+
+function formatHtmlCardForTelegram(rawPayload) {
+  if (!isValidValue(rawPayload)) return null;
+
+  let html = extractAndUnescapePayload(rawPayload);
+
+  html = html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
     .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(p|div|tr|li|h[1-6]|section|article|button|span|label)>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
+    .replace(/<\/(div|p|tr|li|h[1-6]|section|article)>/gi, "\n")
+    .replace(/<span[^>]*>/gi, "")
+    .replace(/<\/span>/gi, " ")
+    .replace(/<[^>]+>/g, "")
     .replace(/ /gi, " ")
     .replace(/&/gi, "&")
     .replace(/</gi, "<")
     .replace(/>/gi, ">")
     .replace(/'/g, "'")
-    .replace(/"/g, '"');
+    .replace(/"/gi, '"');
 
-  const lines = htmlOnly
-    .split(/\r?\n/)
-    .map((l) => l.replace(/\s+/g, " ").trim())
-    .filter((l) => l.length > 0 && !/^(function|const|let|var|if|else|return)\b/.test(l));
+  const seen = new Set();
+  const lines = [];
 
-  // Focus on SIA Market Analysis lines if present, keeping output concise
-  const focusLines = lines.filter((l) =>
-    /SIA MARKET ANALYSIS|ရက်စွဲ|Set-Index|Secondary Set-Index|Set Top|SetIndex Brake|မှန်နှုန်း/i.test(l)
-  );
-
-  const chosenLines = focusLines.length >= 2 ? focusLines : lines.slice(0, 25);
-
-  if (chosenLines.length >= 2) {
-    return chosenLines.map((line) => escapeHtmlText(line)).join("\n");
-  }
-
-  const combinedScripts = scriptMatches.join("\n");
-  const extracted = [];
-  const patterns = [
-    /ရက်စွဲ[^"'\n<]+/g,
-    /Set-Index One Change[^"'\n<]+/gi,
-    /Secondary Set-Index One Change[^"'\n<]+/gi,
-    /Set Top[^"'\n<]+/gi,
-    /SetIndex Brake[^"'\n<]+/gi,
-    /မှန်နှုန်း[^"'\n<]+/g
-  ];
-  for (const pat of patterns) {
-    const matches = combinedScripts.match(pat) || [];
-    for (const m of matches) {
-      const clean = escapeHtmlText(m.replace(/\s+/g, " ").trim());
-      if (clean && !extracted.includes(clean)) extracted.push(clean);
+  for (const rawLine of html.split(/\r?\n/)) {
+    const cleaned = rawLine.replace(/\s+/g, " ").trim();
+    if (!cleaned) continue;
+    if (/^[\[\]{}"',\\]+$/.test(cleaned)) continue;
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      lines.push(escapeHtmlText(cleaned));
     }
   }
 
-  return extracted.length > 0 ? extracted.join("\n") : null;
+  if (lines.length === 0) return null;
+  return lines.join("\n");
 }
 
 function fitTelegramLimit(msg) {
@@ -187,19 +200,19 @@ async function buildMessage(slot, dateStr) {
   if (slot === "18:00") {
     if (!SHEET_DOGET_URL) throw new Error("Missing SHEET_DOGET_URL environment variable");
     const raw = await fetchText(SHEET_DOGET_URL);
-    let cardHtml = raw;
+    let cardSource = raw;
 
     try {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object") {
         if (parsed.status && parsed.status !== "success") return null;
-        cardHtml = parsed.html ?? parsed.card ?? parsed.data ?? "";
+        cardSource = parsed.html ?? parsed.card ?? parsed.data ?? raw;
       }
     } catch {
-      // Raw HTML response from doGet
+      // Raw response or userHtml sandbox payload
     }
 
-    const card = formatHtmlCardForTelegram(cardHtml);
+    const card = formatHtmlCardForTelegram(cardSource);
     if (!card) return null;
 
     return withOptionalFooter(`<b>🕕 5:30 PM Update</b> (${dateStr})\n\n${card}`);
