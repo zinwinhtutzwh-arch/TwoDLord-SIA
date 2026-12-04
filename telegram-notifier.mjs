@@ -10,6 +10,7 @@ const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID || "";
 const APP_DOWNLOAD_URL = (process.env.APP_DOWNLOAD_URL || "").trim();
 const STATE_FILE = path.resolve(process.env.STATE_FILE || "state/sent_slots.json");
+const FORCE_SEND = process.argv.includes("--force") || String(process.env.FORCE_SEND || "").toLowerCase() === "true";
 
 const VALID_SLOTS = ["09:35", "12:03", "14:05", "16:32", "18:00"];
 const TELEGRAM_MAX_LEN = 4000;
@@ -253,7 +254,7 @@ async function run() {
   const lockKey = `${dateStr}_${slot}`;
 
   const sentSlots = readSentSlots(STATE_FILE);
-  if (sentSlots[lockKey]) {
+  if (sentSlots[lockKey] && !FORCE_SEND) {
     console.log(`[SKIP] Already sent ${lockKey}`);
     return;
   }
