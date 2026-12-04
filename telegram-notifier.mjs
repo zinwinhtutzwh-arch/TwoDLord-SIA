@@ -50,7 +50,13 @@ function readSentSlots(filePath) {
   if (!fs.existsSync(filePath)) return {};
   const content = fs.readFileSync(filePath, "utf8").trim();
   if (!content) return {};
-  return JSON.parse(content);
+  try {
+    const parsed = JSON.parse(content);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    console.warn(`[WARN] Invalid JSON in ${filePath}, falling back to empty state.`);
+    return {};
+  }
 }
 
 function writeSentSlot(filePath, key) {
@@ -79,49 +85,48 @@ function escapeHtmlText(str) {
     .replace(/>/g, ">");
 }
 
-function extractAndUnescapePayload(raw) {
-  let str = String(raw);
-
-  const startMarker = '"userHtml"';
-  const endMarker = '"ncc"';
-  const startIdx = str.indexOf(startMarker);
-
-  if (startIdx !== -1) {
-    let slice = str.slice(startIdx + startMarker.length);
-    const endIdx = slice.indexOf(endMarker);
-    if (endIdx !== -1) {
-      slice = slice.slice(0, endIdx);
-    }
-    slice = slice.replace(/^\s*:\s*"?/, "").replace(/"?\s*,?\s*$/, "");
-    str = slice;
+function unescapeDeep(str) {
+  let out = String(str);
+  for (let i = 0; i < 3; i++) {
+    out = out
+      .replace(/\\\\\//g, "/")
+      .replace(/\\\/\//g, "/")
+      .replace(/\\\//g, "/")
+      .replace(/\\\\"/g, '"')
+      .replace(/\\"/g, '"')
+      .replace(/\\x3c/gi, "<")
+      .replace(/\\x3e/gi, ">")
+      .replace(/\\x3d/gi, "=")
+      .replace(/\\x22/gi, '"')
+      .replace(/\\n/g, "\n")
+      .replace(/\\r/g, "")
+      .replace(/\\t/g, " ");
   }
+  return out;
+}
 
-  return str
-    .replace(/\\\\\//g, "/")
-    .replace(/\\\/\//g, "/")
-    .replace(/\\\//g, "/")
-    .replace(/\\\\"/g, '"')
-    .replace(/\\"/g, '"')
-    .replace(/\\x3c/gi, "<")
-    .replace(/\\x3e/gi, ">")
-    .replace(/\\x3d/gi, "=")
-    .replace(/\\x22/gi, '"')
-    .replace(/\\n/g, "\n")
-    .replace(/\\r/g, "")
-    .replace(/\\t/g, " ");
+function extractUserHtmlSlice(raw) {
+  const str = String(raw);
+  const startIdx = str.indexOf("userHtml");
+  if (startIdx === -1) return str;
+
+  const afterStart = str.slice(startIdx + "userHtml".length);
+  const endIdx = afterStart.indexOf('"ncc"');
+  const sliced = endIdx !== -1 ? afterStart.slice(0, endIdx) : afterStart;
+  return sliced.replace(/^[\s"'\\:]+/, "").replace(/[\s"'\\,]+$/, "");
 }
 
 function formatHtmlCardForTelegram(rawPayload) {
   if (!isValidValue(rawPayload)) return null;
 
-  let html = extractAndUnescapePayload(rawPayload);
+  const extractedSlice = extractUserHtmlSlice(rawPayload);
+  let html = unescapeDeep(extractedSlice);
 
   html = html
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "")
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(div|p|tr|li|h[1-6]|section|article)>/gi, "\n")
-    .replace(/<span[^>]*>/gi, "")
     .replace(/<\/span>/gi, " ")
     .replace(/<[^>]+>/g, "")
     .replace(/ /gi, " ")
@@ -131,17 +136,13 @@ function formatHtmlCardForTelegram(rawPayload) {
     .replace(/'/g, "'")
     .replace(/"/gi, '"');
 
-  const seen = new Set();
   const lines = [];
-
   for (const rawLine of html.split(/\r?\n/)) {
     const cleaned = rawLine.replace(/\s+/g, " ").trim();
     if (!cleaned) continue;
     if (/^[\[\]{}"',\\]+$/.test(cleaned)) continue;
-    if (!seen.has(cleaned)) {
-      seen.add(cleaned);
-      lines.push(escapeHtmlText(cleaned));
-    }
+    if (/^(function|const|let|var)\s+/.test(cleaned)) continue;
+    lines.push(escapeHtmlText(cleaned));
   }
 
   if (lines.length === 0) return null;
