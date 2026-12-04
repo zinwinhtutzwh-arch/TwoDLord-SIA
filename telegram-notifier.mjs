@@ -87,7 +87,7 @@ function escapeHtmlText(str) {
 
 function unescapeDeep(str) {
   let out = String(str);
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     out = out
       .replace(/\\\\\//g, "/")
       .replace(/\\\/\//g, "/")
@@ -98,6 +98,10 @@ function unescapeDeep(str) {
       .replace(/\\x3e/gi, ">")
       .replace(/\\x3d/gi, "=")
       .replace(/\\x22/gi, '"')
+      .replace(/\\x26/gi, "&")
+      .replace(/\\x27/gi, "'")
+      .replace(/\\x7b/gi, "{")
+      .replace(/\\x7d/gi, "}")
       .replace(/\\n/g, "\n")
       .replace(/\\r/g, "")
       .replace(/\\t/g, " ");
@@ -106,21 +110,28 @@ function unescapeDeep(str) {
 }
 
 function extractUserHtmlSlice(raw) {
-  const str = String(raw);
-  const startIdx = str.indexOf("userHtml");
-  if (startIdx === -1) return str;
+  // Unescape first so \x22userHtml\x22 and \x22ncc\x22 become standard "userHtml" and "ncc"
+  const decoded = unescapeDeep(raw);
 
-  const afterStart = str.slice(startIdx + "userHtml".length);
-  const endIdx = afterStart.indexOf('"ncc"');
-  const sliced = endIdx !== -1 ? afterStart.slice(0, endIdx) : afterStart;
-  return sliced.replace(/^[\s"'\\:]+/, "").replace(/[\s"'\\,]+$/, "");
+  const startMarker = '"userHtml"';
+  const endMarker = '"ncc"';
+  const startIdx = decoded.indexOf(startMarker);
+
+  if (startIdx === -1) return decoded;
+
+  const afterStart = decoded.slice(startIdx + startMarker.length);
+  const endIdx = afterStart.indexOf(endMarker);
+  const bounded = endIdx !== -1 ? afterStart.slice(0, endIdx) : afterStart;
+
+  return bounded
+    .replace(/^\s*:\s*"?/, "")
+    .replace(/"?\s*,?\s*$/, "");
 }
 
 function formatHtmlCardForTelegram(rawPayload) {
   if (!isValidValue(rawPayload)) return null;
 
-  const extractedSlice = extractUserHtmlSlice(rawPayload);
-  let html = unescapeDeep(extractedSlice);
+  let html = extractUserHtmlSlice(rawPayload);
 
   html = html
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
@@ -136,17 +147,41 @@ function formatHtmlCardForTelegram(rawPayload) {
     .replace(/'/g, "'")
     .replace(/"/gi, '"');
 
-  const lines = [];
-  for (const rawLine of html.split(/\r?\n/)) {
-    const cleaned = rawLine.replace(/\s+/g, " ").trim();
-    if (!cleaned) continue;
-    if (/^[\[\]{}"',\\]+$/.test(cleaned)) continue;
-    if (/^(function|const|let|var)\s+/.test(cleaned)) continue;
-    lines.push(escapeHtmlText(cleaned));
+  const rawLines = html
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, " ").trim())
+    .filter((l) => l.length > 0 && !/^[\[\]{}"',\\]+$/.test(l));
+
+  if (rawLines.length === 0) return null;
+
+  // Format cleanly: pair "မှန်နှုန်း: ..." right next to its indicator line
+  const formatted = [];
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    const nextLine = rawLines[i + 1] || "";
+
+    if (/^SIA MARKET ANALYSIS$/i.test(line)) {
+      formatted.push(`<b>📊 ${escapeHtmlText(line)}</b>`);
+    } else if (/^📅/.test(line)) {
+      formatted.push(`${escapeHtmlText(line)}\n`);
+    } else if (nextLine.startsWith("မှန်နှုန်း:")) {
+      const parts = line.split(":");
+      if (parts.length >= 2) {
+        const label = escapeHtmlText(parts[0].trim());
+        const val = escapeHtmlText(parts.slice(1).join(":").trim());
+        formatted.push(`• ${label}: <code>${val}</code> (${escapeHtmlText(nextLine)})`);
+      } else {
+        formatted.push(`• ${escapeHtmlText(line)} (${escapeHtmlText(nextLine)})`);
+      }
+      i++; // Skip nextLine since it's merged
+    } else if (/^For educational/i.test(line)) {
+      formatted.push(`\n<i>${escapeHtmlText(line)}</i>`);
+    } else {
+      formatted.push(escapeHtmlText(line));
+    }
   }
 
-  if (lines.length === 0) return null;
-  return lines.join("\n");
+  return formatted.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 function fitTelegramLimit(msg) {
