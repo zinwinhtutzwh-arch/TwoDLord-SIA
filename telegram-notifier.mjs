@@ -80,53 +80,60 @@ function escapeHtmlText(str) {
 function formatHtmlCardForTelegram(rawHtml) {
   if (!isValidValue(rawHtml)) return null;
 
-  let text = String(rawHtml);
+  const text = String(rawHtml);
 
-  // Remove <script> and <style> blocks completely (including minified JS code)
-  text = text
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "")
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "");
+  // Extract script content before removing <script> tags in case data is rendered via JS
+  const scriptMatches = [...text.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]);
 
-  // If it looks like raw JS code rather than card text/HTML, reject it
-  if (/\bfunction\s*\(|\bconst\s+|\blet\s+|\bvar\s+|=>\s*\{/.test(text) && !/<[a-z][\s\S]*>/i.test(text)) {
-    return null;
+  // Remove <script> and <style> blocks for HTML parsing
+  let htmlOnly = text
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "\n")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "\n");
+
+  // Convert line breaks and containers to newlines
+  htmlOnly = htmlOnly
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|tr|li|h[1-6]|section|article|button|span|label)>/gi, "\n")
+    .replace(/<[^>]+>/g, " ");
+
+  htmlOnly = htmlOnly
+    .replace(/ /gi, " ")
+    .replace(/&/gi, "&")
+    .replace(/</gi, "<")
+    .replace(/>/gi, ">")
+    .replace(/'/g, "'")
+    .replace(/"/g, '"');
+
+  const lines = htmlOnly
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, " ").trim())
+    .filter((l) => l.length > 0 && !/^(function|const|let|var|if|else|return)\b/.test(l));
+
+  // If HTML body had visible card text, format it cleanly
+  if (lines.length >= 2) {
+    return lines.map((line) => escapeHtmlText(line)).join("\n");
   }
 
-  // Convert line breaks and block tags into newlines
-  text = text
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<\/(p|div|tr|li|h[1-6]|section|article)>/gi, "\n")
-    .replace(/<td[^>]*>/gi, "")
-    .replace(/<\/td>/gi, " | ");
+  // Fallback: if card values are inside JS/script variables or strings, pull key lines
+  const combinedScripts = scriptMatches.join("\n");
+  const extracted = [];
+  const patterns = [
+    /ရက်စွဲ[^"'\n<]+/g,
+    /Set-Index One Change[^"'\n<]+/gi,
+    /Secondary Set-Index One Change[^"'\n<]+/gi,
+    /Set Top[^"'\n<]+/gi,
+    /SetIndex Brake[^"'\n<]+/gi,
+    /မှန်နှုန်း[^"'\n<]+/g
+  ];
+  for (const pat of patterns) {
+    const matches = combinedScripts.match(pat) || [];
+    for (const m of matches) {
+      const clean = escapeHtmlText(m.replace(/\s+/g, " ").trim());
+      if (clean && !extracted.includes(clean)) extracted.push(clean);
+    }
+  }
 
-  // Temporarily protect allowed Telegram HTML tags
-  const allowedTags = [];
-  text = text.replace(/<\/?(b|strong|i|em|code|pre|u|s)\b[^>]*>/gi, (match) => {
-    const tagName = match.replace(/^<\/?|[\s/>].*$/g, "").toLowerCase();
-    const isClosing = /^<\//.test(match);
-    const cleanTag = isClosing ? `</${tagName}>` : `<${tagName}>`;
-    const token = `@@TG_TAG_${allowedTags.length}@@`;
-    allowedTags.push(cleanTag);
-    return token;
-  });
-
-  // Strip any remaining HTML tags, then escape stray < or > so Telegram never chokes
-  text = text.replace(/<[^>]*>/g, "");
-  text = escapeHtmlText(text);
-
-  // Restore allowed Telegram tags
-  allowedTags.forEach((tag, idx) => {
-    text = text.replace(`@@TG_TAG_${idx}@@`, tag);
-  });
-
-  // Clean up extra blank lines and pipe spacing
-  text = text
-    .replace(/[ \t]+\|/g, " |")
-    .replace(/\|\s*\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-
-  return isValidValue(text) ? text : null;
+  return extracted.length > 0 ? extracted.join("\n") : null;
 }
 
 function withOptionalFooter(body) {
