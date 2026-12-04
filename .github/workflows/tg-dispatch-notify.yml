@@ -1,0 +1,62 @@
+name: Telegram Dispatch Notify
+
+on:
+  repository_dispatch:
+    types: [tg-notify]
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: "Slot to run (Asia/Yangon)"
+        required: true
+        default: "12:03"
+        type: choice
+        options:
+          - "09:35"
+          - "12:03"
+          - "14:05"
+          - "16:32"
+          - "18:00"
+
+permissions:
+  contents: write
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run Telegram Notifier
+        env:
+          SLOT: ${{ github.event.client_payload.slot || inputs.slot }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SHEET_DOGET_URL: ${{ secrets.SHEET_DOGET_URL }}
+          APP_DOWNLOAD_URL: ${{ secrets.APP_DOWNLOAD_URL }}
+        run: node telegram-notifier.mjs --slot "$SLOT"
+
+      - name: Commit and push sent slot state if changed
+        run: |
+          if [ ! -f state/sent_slots.json ]; then
+            echo "No state/sent_slots.json file generated; nothing to push."
+            exit 0
+          fi
+          if git diff --quiet -- state/sent_slots.json 2>/dev/null && git ls-files --error-unmatch state/sent_slots.json >/dev/null 2>&1; then
+            echo "No state changes to push."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/sent_slots.json
+          git commit -m "chore(tg): lock sent slot [skip ci]"
+          for attempt in 1 2 3; do
+            git pull --rebase --autostash origin HEAD && git push && exit 0
+            sleep 2
+          done
+          exit 1
