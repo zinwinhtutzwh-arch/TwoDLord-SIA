@@ -5,6 +5,8 @@ import path from "node:path";
 const WORKER_1_URL = process.env.WORKER_1_URL || "https://data-sia-result.zinwinhtut-zwh.workers.dev/latest";
 const WORKER_2_URL = process.env.WORKER_2_URL || "https://2dlord-sia-worker.zinwinhtut-zwh.workers.dev/latest";
 const SHEET_DOGET_URL = process.env.SHEET_DOGET_URL || "";
+const HOLIDAY_API_URL = process.env.HOLIDAY_API_URL || "https://api.lucky2d.com/api/holiday/GetHolidayList";
+const MARKET_HOURS_SET_URL = process.env.MARKET_HOURS_SET_URL || "https://markethours.io/market-holidays/set";
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID || "";
@@ -14,6 +16,21 @@ const FORCE_SEND = process.argv.includes("--force") || String(process.env.FORCE_
 
 const VALID_SLOTS = ["09:35", "12:03", "14:05", "16:32", "18:00"];
 const TELEGRAM_MAX_LEN = 4000;
+
+const MONTH_MAP = {
+  jan: "01", january: "01",
+  feb: "02", february: "02",
+  mar: "03", march: "03",
+  apr: "04", april: "04",
+  may: "05",
+  jun: "06", june: "06",
+  jul: "07", july: "07",
+  aug: "08", august: "08",
+  sep: "09", sept: "09", september: "09",
+  oct: "10", october: "10",
+  nov: "11", november: "11",
+  dec: "12", december: "12"
+};
 
 // --- Helpers ---
 function isValidValue(val) {
@@ -27,13 +44,200 @@ function isValidValue(val) {
   );
 }
 
-function getYangonDateString() {
+function getYangonDateString(dateObj = new Date()) {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Yangon",
     year: "numeric",
     month: "2-digit",
     day: "2-digit"
-  }).format(new Date());
+  }).format(dateObj); // YYYY-MM-DD
+}
+
+function getYangonYear(dateObj = new Date()) {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Yangon",
+    year: "numeric"
+  }).format(dateObj); // YYYY
+}
+
+function getYangonWeekday(dateObj = new Date()) {
+  return new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Yangon",
+    weekday: "short"
+  }).format(dateObj); // "Sun", "Mon", ..., "Sat"
+}
+
+function isYangonWeekend(dateObj = new Date()) {
+  const day = getYangonWeekday(dateObj);
+  return day === "Sat" || day === "Sun";
+}
+
+function normalizeDateKey(rawDate, defaultYear = null) {
+  if (!isValidValue(rawDate)) return null;
+  const s = String(rawDate).trim();
+
+  // YYYY-MM-DD or YYYY/MM/DD
+  const isoMatch = s.match(/\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b/);
+  if (isoMatch) {
+    return `${isoMatch[1]}-${isoMatch[2].padStart(2, "0")}-${isoMatch[3].padStart(2, "0")}`;
+  }
+
+  // DD-MM-YYYY or DD/MM/YYYY
+  const dmyMatch = s.match(/\b(\d{1,2})[-/](\d{1,2})[-/](\d{4})\b/);
+  if (dmyMatch) {
+    return `${dmyMatch[3]}-${dmyMatch[2].padStart(2, "0")}-${dmyMatch[1].padStart(2, "0")}`;
+  }
+
+  // Month DD, YYYY (e.g., Dec 7, 2026 or December 10, 2026)
+  const mdyTextMatch = s.match(/\b([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b/);
+  if (mdyTextMatch) {
+    const mm = MONTH_MAP[mdyTextMatch[1].toLowerCase()];
+    if (mm) {
+      return `${mdyTextMatch[3]}-${mm}-${mdyTextMatch[2].padStart(2, "0")}`;
+    }
+  }
+
+  // Month + Day without year (e.g., "Dec 7" using defaultYear)
+  if (defaultYear) {
+    const mdOnlyMatch = s.match(/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})\b/i);
+    if (mdOnlyMatch) {
+      const mm = MONTH_MAP[mdOnlyMatch[1].toLowerCase()];
+      if (mm) {
+        return `${defaultYear}-${mm}-${mdOnlyMatch[2].padStart(2, "0")}`;
+      }
+    }
+  }
+
+  return null;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 10_000) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function fetchLucky2dHolidays() {
+  if (!HOLIDAY_API_URL) return [];
+  try {
+    const res = await fetchWithTimeout(HOLIDAY_API_URL, {
+      headers: { Accept: "application/json" }
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    const data = await res.json();
+    const list = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.data)
+        ? data.data
+        : Array.isArray(data?.holidays)
+          ? data.holidays
+          : [];
+
+    const dates = [];
+    for (const item of list) {
+      if (!item || typeof item !== "object") continue;
+      const status = String(item.status ?? "ACTIVE").trim().toUpperCase();
+      if (status !== "ACTIVE") continue;
+
+      const key = normalizeDateKey(item.date) || normalizeDateKey(item.date_Str);
+      if (key) dates.push(key);
+    }
+    return dates;
+  } catch (err) {
+    console.warn(`[WARN] Lucky2D holiday API failed (${err.message}).`);
+    return [];
+  }
+}
+
+function parseMarketHoursHtml(html, fallbackYear) {
+  const dates = new Set();
+
+  // Extract year if page explicitly mentions e.g. "2026"
+  const yearMatch = html.match(/\b(202[4-9]|203\d)\b/);
+  const activeYear = yearMatch ? yearMatch[1] : fallbackYear;
+
+  // Match each <li> block containing month & day spans like <span ...>Dec</span><span ...>7</span>
+  const liMatches = html.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi);
+  for (const li of liMatches) {
+    const liHtml = li[1];
+    const spanTexts = [...liHtml.matchAll(/<span\b[^>]*>([\s\S]*?)<\/span>/gi)]
+      .map((m) => m[1].replace(/<[^>]+>/g, "").trim());
+
+    if (spanTexts.length >= 2) {
+      const monthStr = spanTexts[0];
+      const dayStr = spanTexts[1];
+      const key = normalizeDateKey(`${monthStr} ${dayStr}`, activeYear);
+      if (key) dates.add(key);
+    }
+  }
+
+  // Fallback scan on plain text if <li> structure differs
+  const plainText = html
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/ /gi, " ")
+    .replace(/\s+/g, " ");
+
+  for (const m of plainText.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)) {
+    const key = normalizeDateKey(m[0], activeYear);
+    if (key) dates.add(key);
+  }
+
+  for (const m of plainText.matchAll(/\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}\b/gi)) {
+    const key = normalizeDateKey(m[0], activeYear);
+    if (key) dates.add(key);
+  }
+
+  return [...dates];
+}
+
+async function fetchMarketHoursSetHolidays(nowObj = new Date()) {
+  if (!MARKET_HOURS_SET_URL) return [];
+  const fallbackYear = getYangonYear(nowObj);
+
+  try {
+    const res = await fetchWithTimeout(MARKET_HOURS_SET_URL, {
+      redirect: "follow",
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; MarketNotifier/1.0)",
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+      }
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+    const html = await res.text();
+    return parseMarketHoursHtml(html, fallbackYear);
+  } catch (err) {
+    console.warn(`[WARN] MarketHours SET fetch failed (${err.message}).`);
+    return [];
+  }
+}
+
+async function checkHolidayOrWeekend(dateStr, nowObj = new Date()) {
+  if (isYangonWeekend(nowObj)) {
+    return { isHoliday: true, reason: `Weekend (${getYangonWeekday(nowObj)})` };
+  }
+
+  const [lucky2dDates, marketHoursDates] = await Promise.all([
+    fetchLucky2dHolidays(),
+    fetchMarketHoursSetHolidays(nowObj)
+  ]);
+
+  if (lucky2dDates.includes(dateStr)) {
+    return { isHoliday: true, reason: `Lucky2D Holiday (${dateStr})` };
+  }
+
+  if (marketHoursDates.includes(dateStr)) {
+    return { isHoliday: true, reason: `MarketHours SET Holiday (${dateStr})` };
+  }
+
+  return { isHoliday: false, reason: null };
 }
 
 function resolveSlot() {
@@ -110,7 +314,6 @@ function unescapeDeep(str) {
 }
 
 function extractUserHtmlSlice(raw) {
-  // Unescape first so \x22userHtml\x22 and \x22ncc\x22 become standard "userHtml" and "ncc"
   const decoded = unescapeDeep(raw);
 
   const startMarker = '"userHtml"';
@@ -154,7 +357,6 @@ function formatHtmlCardForTelegram(rawPayload) {
 
   if (rawLines.length === 0) return null;
 
-  // Format cleanly: pair "မှန်နှုန်း: ..." right next to its indicator line
   const formatted = [];
   for (let i = 0; i < rawLines.length; i++) {
     const line = rawLines[i];
@@ -173,7 +375,7 @@ function formatHtmlCardForTelegram(rawPayload) {
       } else {
         formatted.push(`• ${escapeHtmlText(line)} (${escapeHtmlText(nextLine)})`);
       }
-      i++; // Skip nextLine since it's merged
+      i++;
     } else if (/^For educational/i.test(line)) {
       formatted.push(`\n<i>${escapeHtmlText(line)}</i>`);
     } else {
@@ -286,13 +488,22 @@ async function postToTelegram(text) {
 // --- Main Execution ---
 async function run() {
   const slot = resolveSlot();
-  const dateStr = getYangonDateString();
+  const nowObj = new Date();
+  const dateStr = getYangonDateString(nowObj);
   const lockKey = `${dateStr}_${slot}`;
 
   const sentSlots = readSentSlots(STATE_FILE);
   if (sentSlots[lockKey] && !FORCE_SEND) {
     console.log(`[SKIP] Already sent ${lockKey}`);
     return;
+  }
+
+  if (!FORCE_SEND) {
+    const holidayCheck = await checkHolidayOrWeekend(dateStr, nowObj);
+    if (holidayCheck.isHoliday) {
+      console.log(`[SKIP] ${holidayCheck.reason} for ${lockKey}`);
+      return;
+    }
   }
 
   const message = await buildMessage(slot, dateStr);
