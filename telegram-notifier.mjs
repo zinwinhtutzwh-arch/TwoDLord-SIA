@@ -16,6 +16,7 @@ const FORCE_SEND = process.argv.includes("--force") || String(process.env.FORCE_
 
 const VALID_SLOTS = ["09:35", "12:03", "14:05", "16:32", "18:00"];
 const CLEANUP_SLOT = "09:35";
+const HOLIDAY_USD_SLOT = "18:00";
 const TELEGRAM_MAX_LEN = 4000;
 
 const MONTH_MAP = {
@@ -182,7 +183,7 @@ function parseMarketHoursHtml(html, fallbackYear) {
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
     .replace(/<[^>]+>/g, " ")
-    .replace(/ /gi, " ")
+    .replace(/\u00a0/gi, " ")
     .replace(/\s+/g, " ");
 
   for (const m of plainText.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)) {
@@ -272,21 +273,30 @@ function saveSentSlots(filePath, data) {
 function cleanupStaleSentSlots(filePath, todayStr) {
   const current = readSentSlots(filePath);
   const kept = {};
-  let removedCount = 0;
+  let removedStaleCount = 0;
+  let removedUsdCount = 0;
 
   for (const [key, val] of Object.entries(current)) {
-    if (key.startsWith(`${todayStr}_`)) {
-      kept[key] = val;
-    } else {
-      removedCount++;
+    if (!key.startsWith(`${todayStr}_`)) {
+      removedStaleCount++;
+      continue;
     }
+
+    if (key.includes("_USD_")) {
+      removedUsdCount++;
+      continue;
+    }
+
+    kept[key] = val;
   }
 
-  if (removedCount > 0 || !fs.existsSync(filePath)) {
+  if (removedStaleCount > 0 || removedUsdCount > 0 || !fs.existsSync(filePath)) {
     saveSentSlots(filePath, kept);
-    console.log(`[CLEANUP] Removed ${removedCount} stale sent slot(s) for dates other than ${todayStr}.`);
+    console.log(
+      `[CLEANUP] Removed ${removedStaleCount} stale slot(s) and ${removedUsdCount} USD key(s) for ${todayStr}.`
+    );
   } else {
-    console.log(`[CLEANUP] No stale sent slots to remove for ${todayStr}.`);
+    console.log(`[CLEANUP] No stale sent slots or USD keys to remove for ${todayStr}.`);
   }
 
   return kept;
@@ -315,6 +325,32 @@ function escapeHtmlText(str) {
     .replace(/&/g, "&")
     .replace(/</g, "<")
     .replace(/>/g, ">");
+}
+
+function formatUsdLineFromPayload(payload) {
+  const buy = payload?.usd?.buy;
+  const sell = payload?.usd?.sell;
+  const parts = [];
+
+  if (isValidValue(buy)) {
+    parts.push(`Buy <code>${escapeHtmlText(String(buy).trim())}</code> MMK`);
+  }
+  if (isValidValue(sell)) {
+    parts.push(`Sell <code>${escapeHtmlText(String(sell).trim())}</code> MMK`);
+  }
+
+  if (parts.length === 0) return null;
+  return `💵 USD: ${parts.join(" / ")}`;
+}
+
+async function getUsdLineSafe(cachedPayload = null) {
+  try {
+    const payload = cachedPayload || (await fetchJson(WORKER_2_URL));
+    return formatUsdLineFromPayload(payload);
+  } catch (err) {
+    console.warn(`[WARN] Failed to fetch USD rate from Worker 2: ${err.message}`);
+    return null;
+  }
 }
 
 function unescapeDeep(str) {
@@ -371,12 +407,12 @@ function formatHtmlCardForTelegram(rawPayload) {
     .replace(/<\/(div|p|tr|li|h[1-6]|section|article)>/gi, "\n")
     .replace(/<\/span>/gi, " ")
     .replace(/<[^>]+>/g, "")
-    .replace(/ /gi, " ")
+    .replace(/\u00a0/gi, " ")
     .replace(/&/gi, "&")
     .replace(/</gi, "<")
     .replace(/>/gi, ">")
-    .replace(/'/g, "'")
-    .replace(/"/gi, '"');
+    .replace(/"/gi, '"')
+    .replace(/'/gi, "'");
 
   const rawLines = html
     .split(/\r?\n/)
@@ -419,12 +455,26 @@ function fitTelegramLimit(msg) {
   return `${msg.slice(0, TELEGRAM_MAX_LEN - 20).trim()}\n\n...(truncated)`;
 }
 
-function withOptionalFooter(body) {
-  if (!APP_DOWNLOAD_URL) return body;
-  return `${body}\n\n📲 App Download: ${APP_DOWNLOAD_URL}`;
+function withOptionalFooter(body, usdLine = null) {
+  let out = body;
+  if (isValidValue(usdLine)) {
+    out += `\n\n${usdLine}`;
+  }
+  if (APP_DOWNLOAD_URL) {
+    out += `\n\n📲 App Download: ${APP_DOWNLOAD_URL}`;
+  }
+  return out;
 }
 
 // --- Slot Message Builders ---
+async function buildHolidayUsdMessage(dateStr) {
+  const usdLine = await getUsdLineSafe();
+  if (!usdLine) return null;
+
+  const body = `<b>🕕 USD Exchange Rate</b> (${dateStr})\n\n${usdLine}`;
+  return APP_DOWNLOAD_URL ? `${body}\n\n📲 App Download: ${APP_DOWNLOAD_URL}` : body;
+}
+
 async function buildMessage(slot, dateStr) {
   if (slot === "09:35" || slot === "14:05") {
     const payload = await fetchJson(WORKER_2_URL);
@@ -438,11 +488,13 @@ async function buildMessage(slot, dateStr) {
     const label = slot === "09:35" ? "9:30 AM Modern / Internet" : "2:00 PM Modern / Internet";
     const modernDisp = isValidValue(modern) ? `<code>${String(modern).trim()}</code>` : "--";
     const internetDisp = isValidValue(internet) ? `<code>${String(internet).trim()}</code>` : "--";
+    const usdLine = await getUsdLineSafe(payload);
 
     return withOptionalFooter(
       `<b>🕒 ${label}</b> (${dateStr})\n` +
       `• Modern: ${modernDisp}\n` +
-      `• Internet: ${internetDisp}`
+      `• Internet: ${internetDisp}`,
+      usdLine
     );
   }
 
@@ -461,7 +513,8 @@ async function buildMessage(slot, dateStr) {
     if (isValidValue(setVal)) text += `\n• SET: <code>${String(setVal).trim()}</code>`;
     if (isValidValue(val)) text += `\n• VAL: <code>${String(val).trim()}</code>`;
 
-    return withOptionalFooter(text);
+    const usdLine = await getUsdLineSafe();
+    return withOptionalFooter(text, usdLine);
   }
 
   if (slot === "18:00") {
@@ -482,7 +535,8 @@ async function buildMessage(slot, dateStr) {
     const card = formatHtmlCardForTelegram(cardSource);
     if (!card) return null;
 
-    return withOptionalFooter(`<b>🕕 5:30 PM Update</b> (${dateStr})\n\n${card}`);
+    const usdLine = await getUsdLineSafe();
+    return withOptionalFooter(`<b>🕕 5:30 PM Update</b> (${dateStr})\n\n${card}`, usdLine);
   }
 
   return null;
@@ -519,23 +573,48 @@ async function run() {
   const nowObj = new Date();
   const dateStr = getYangonDateString(nowObj);
   const lockKey = `${dateStr}_${slot}`;
+  const usdHolidayLockKey = `${dateStr}_USD_${HOLIDAY_USD_SLOT}`;
 
   let sentSlots = readSentSlots(STATE_FILE);
   if (slot === CLEANUP_SLOT) {
     sentSlots = cleanupStaleSentSlots(STATE_FILE, dateStr);
   }
 
-  if (sentSlots[lockKey] && !FORCE_SEND) {
-    console.log(`[SKIP] Already sent ${lockKey}`);
+  let isHoliday = false;
+  let holidayReason = null;
+  if (!FORCE_SEND) {
+    const holidayCheck = await checkHolidayOrWeekend(dateStr, nowObj);
+    isHoliday = holidayCheck.isHoliday;
+    holidayReason = holidayCheck.reason;
+  }
+
+  // ပိတ်ရက် (Weekend / Holiday) မှာ 6:00 PM (18:00) ရောက်ရင် USD ဈေးတစ်ခုတည်း သီးခြားပို့မယ် (2D လုံးဝမပို့)
+  if (isHoliday) {
+    if (slot === HOLIDAY_USD_SLOT) {
+      if (sentSlots[usdHolidayLockKey] && !FORCE_SEND) {
+        console.log(`[SKIP] Already sent ${usdHolidayLockKey}`);
+        return;
+      }
+
+      const usdMessage = await buildHolidayUsdMessage(dateStr);
+      if (!usdMessage) {
+        console.log(`[SKIP] No valid USD rate for ${usdHolidayLockKey}`);
+        return;
+      }
+
+      await postToTelegram(usdMessage);
+      writeSentSlot(STATE_FILE, usdHolidayLockKey, sentSlots);
+      console.log(`[DONE] Sent and recorded ${usdHolidayLockKey}`);
+      return;
+    }
+
+    console.log(`[SKIP] ${holidayReason} for ${lockKey}`);
     return;
   }
 
-  if (!FORCE_SEND) {
-    const holidayCheck = await checkHolidayOrWeekend(dateStr, nowObj);
-    if (holidayCheck.isHoliday) {
-      console.log(`[SKIP] ${holidayCheck.reason} for ${lockKey}`);
-      return;
-    }
+  if (sentSlots[lockKey] && !FORCE_SEND) {
+    console.log(`[SKIP] Already sent ${lockKey}`);
+    return;
   }
 
   const message = await buildMessage(slot, dateStr);
