@@ -8,14 +8,13 @@ const SHEET_DOGET_URL = process.env.SHEET_DOGET_URL || "";
 const HOLIDAY_API_URL = process.env.HOLIDAY_API_URL || "https://api.lucky2d.com/api/holiday/GetHolidayList";
 const MARKET_HOURS_SET_URL = process.env.MARKET_HOURS_SET_URL || "https://markethours.io/market-holidays/set";
 
-// 00-99 card percentage source (JSON array/map or HTML with width: XX%)
-const CARD_PERCENT_URL = process.env.CARD_PERCENT_URL || "";
+const CARD_PERCENT_URL = (process.env.CARD_PERCENT_URL || "").trim();
 const CONFIRM_THRESHOLD_PCT = Number(process.env.CONFIRM_THRESHOLD_PCT || "97");
 
-// Start at 10:20 Yangon time, check every 5 minutes
+// Start at 10:20 Yangon time, check every 10 minutes up to 10 attempts by default
 const WINDOW_START_MINUTES = 10 * 60 + 20; // 10:20 = 620 mins
-const POLL_INTERVAL_MS = 5 * 60 * 1000;   // 5 minutes
-const MAX_POLL_ATTEMPTS = Number(process.env.MAX_POLL_ATTEMPTS || "24"); // up to 2 hours if run in single process
+const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || String(10 * 60 * 1000));
+const MAX_POLL_ATTEMPTS = Number(process.env.MAX_POLL_ATTEMPTS || "10");
 
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID || "";
@@ -357,29 +356,38 @@ function escapeHtmlText(str) {
     .replace(/>/g, "&gt;");
 }
 
-// --- 00-99 Percentage & Sequential 3-Digit Triplet Logic ---
-function parseCardPercentages(rawPayload) {
+// --- 00-99 Percentage Parsing & Sequential 3-Digit Triplet Logic ---
+function normalize00to99Map(rawMap = {}) {
   const map = new Map();
   for (let n = 0; n < 100; n++) {
     map.set(String(n).padStart(2, "0"), 0);
   }
+  for (const [k, v] of Object.entries(rawMap || {})) {
+    const key = String(k).trim().padStart(2, "0");
+    const numPct = parseFloat(String(v).replace("%", "").trim());
+    if (map.has(key) && Number.isFinite(numPct)) {
+      map.set(key, numPct);
+    }
+  }
+  return map;
+}
 
+function parseCardPercentages(rawPayload) {
+  const map = normalize00to99Map({});
   if (!rawPayload) return map;
 
   if (typeof rawPayload === "object") {
-    const entries = Array.isArray(rawPayload?.cards)
-      ? rawPayload.cards
-      : Array.isArray(rawPayload?.data)
-        ? rawPayload.data
-        : Array.isArray(rawPayload)
-          ? rawPayload
-          : Object.entries(rawPayload);
+    const nested =
+      rawPayload?.cards ??
+      rawPayload?.percentages ??
+      rawPayload?.card_percentages ??
+      rawPayload?.data;
 
-    if (Array.isArray(entries)) {
-      for (const item of entries) {
+    if (Array.isArray(nested)) {
+      for (const item of nested) {
         if (!item || typeof item !== "object") continue;
-        const rawNum = item.number ?? item.num ?? item.digit ?? item.key;
-        const rawPct = item.percent ?? item.pct ?? item.width ?? item.value;
+        const rawNum = item.number ?? item.num ?? item.digit ?? item.key ?? item.card;
+        const rawPct = item.percent ?? item.pct ?? item.width ?? item.value ?? item.rate;
         if (rawNum !== undefined && rawPct !== undefined) {
           const key = String(rawNum).trim().padStart(2, "0");
           const numPct = parseFloat(String(rawPct).replace("%", "").trim());
@@ -388,21 +396,22 @@ function parseCardPercentages(rawPayload) {
           }
         }
       }
-    } else if (rawPayload && typeof rawPayload === "object") {
-      for (const [k, v] of Object.entries(rawPayload)) {
-        const key = String(k).trim().padStart(2, "0");
-        const numPct = parseFloat(String(v).replace("%", "").trim());
-        if (map.has(key) && Number.isFinite(numPct)) {
-          map.set(key, numPct);
-        }
+      return map;
+    }
+
+    const dictSource = nested && typeof nested === "object" ? nested : rawPayload;
+    for (const [k, v] of Object.entries(dictSource)) {
+      const key = String(k).trim().padStart(2, "0");
+      const numPct = parseFloat(String(v).replace("%", "").trim());
+      if (map.has(key) && Number.isFinite(numPct)) {
+        map.set(key, numPct);
       }
     }
     return map;
   }
 
   const text = String(rawPayload);
-  const blockMatches = text.matchAll(/["']?(\d{2})["']?\s*[:=]\s*["']?([\d.]+)%?["']?/g);
-  for (const m of blockMatches) {
+  for (const m of text.matchAll(/["']?(\d{2})["']?\s*[:=]\s*["']?([\d.]+)%?["']?/g)) {
     const key = m[1];
     const numPct = parseFloat(m[2]);
     if (map.has(key) && Number.isFinite(numPct)) {
@@ -413,6 +422,43 @@ function parseCardPercentages(rawPayload) {
   return map;
 }
 
+async function fetchCardPercentagesMap() {
+  if (CARD_PERCENT_URL) {
+    const res = await fetchWithTimeout(CARD_PERCENT_URL, {
+      headers: { Accept: "application/json, text/html, */*" }
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status} from ${CARD_PERCENT_URL}`);
+
+    const contentType = res.headers.get("content-type") || "";
+    const rawBody = contentType.includes("application/json") ? await res.json() : await res.text();
+
+    if (typeof rawBody === "string") {
+      try {
+        return parseCardPercentages(JSON.parse(rawBody));
+      } catch {
+        return parseCardPercentages(rawBody);
+      }
+    }
+    return parseCardPercentages(rawBody);
+  }
+
+  // Fallback to existing workers if CARD_PERCENT_URL is not separately provided
+  try {
+    const w2 = await fetchJson(WORKER_2_URL);
+    const parsedW2 = parseCardPercentages(w2);
+    if ([...parsedW2.values()].some((v) => v > 0)) return parsedW2;
+  } catch {
+    // Ignore and try WORKER_1_URL
+  }
+
+  try {
+    const w1 = await fetchJson(WORKER_1_URL);
+    return parseCardPercentages(w1);
+  } catch {
+    return null;
+  }
+}
+
 function evaluateLeadingDigitTriplets(cardPctMap, thresholdPct = 97) {
   const aboveThresholdCards = [];
   for (const [numStr, pct] of cardPctMap.entries()) {
@@ -421,18 +467,17 @@ function evaluateLeadingDigitTriplets(cardPctMap, thresholdPct = 97) {
     }
   }
 
-  // Sum % by each leading digit (0 through 9), 10 cards per leading digit
+  // Sum percentages by leading digit (0-9), 10 cards per leading digit
   const digitSums = new Array(10).fill(0);
   for (let d = 0; d < 10; d++) {
     let sum = 0;
     for (let u = 0; u < 10; u++) {
-      const key = `${d}${u}`;
-      sum += cardPctMap.get(key) ?? 0;
+      sum += cardPctMap.get(`${d}${u}`) ?? 0;
     }
     digitSums[d] = Number(sum.toFixed(4));
   }
 
-  // Evaluate all 10 sequential 3-digit triplets (0-1-2 through 9-0-1)
+  // Select the single sequential 3-digit triplet (0-1-2 through 9-0-1) with highest combined %
   let bestTriplet = null;
   for (const triplet of SEQUENTIAL_TRIPLETS) {
     const [a, b, c] = triplet;
@@ -461,35 +506,16 @@ function evaluateLeadingDigitTriplets(cardPctMap, thresholdPct = 97) {
 }
 
 async function fetchConfirmedTripletAbove97() {
-  if (!CARD_PERCENT_URL) {
-    console.warn("[WARN] CARD_PERCENT_URL is not set; cannot verify >97% card data.");
+  const cardPctMap = await fetchCardPercentagesMap();
+  if (!cardPctMap) {
+    console.warn("[WARN] No 00-99 percentage source available to verify >97% card data.");
     return null;
   }
 
-  const res = await fetchWithTimeout(CARD_PERCENT_URL, {
-    headers: { Accept: "application/json, text/html, */*" }
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status} from ${CARD_PERCENT_URL}`);
-
-  const contentType = res.headers.get("content-type") || "";
-  const rawBody = contentType.includes("application/json") ? await res.json() : await res.text();
-
-  let parsedPayload = rawBody;
-  if (typeof rawBody === "string") {
-    try {
-      parsedPayload = JSON.parse(rawBody);
-    } catch {
-      parsedPayload = rawBody;
-    }
-  }
-
-  const cardPctMap = parseCardPercentages(parsedPayload);
   const result = evaluateLeadingDigitTriplets(cardPctMap, CONFIRM_THRESHOLD_PCT);
-
   if (!result.confirmed || !result.bestTriplet) {
     return null;
   }
-
   return result;
 }
 
@@ -648,31 +674,40 @@ async function build1020ConfirmedMessage(dateStr) {
     return null;
   }
 
-  for (let attempt = 1; attempt <= MAX_POLL_ATTEMPTS; attempt++) {
+  const intervalMs = Number.isFinite(POLL_INTERVAL_MS) && POLL_INTERVAL_MS > 0 ? POLL_INTERVAL_MS : 600_000;
+  const maxAttempts = Number.isFinite(MAX_POLL_ATTEMPTS) && MAX_POLL_ATTEMPTS >= 1 ? MAX_POLL_ATTEMPTS : 10;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const nowCheck = new Date();
     const minsNow = getYangonMinutesOfDay(nowCheck);
-    console.log(`[CHECK #${attempt}] Yangon mins=${minsNow} (start=${WINDOW_START_MINUTES}), threshold >${CONFIRM_THRESHOLD_PCT}%`);
+    console.log(
+      `[CHECK #${attempt}/${maxAttempts}] Yangon mins=${minsNow} (start=${WINDOW_START_MINUTES}), threshold >${CONFIRM_THRESHOLD_PCT}%`
+    );
 
-    const evalResult = await fetchConfirmedTripletAbove97();
-    if (evalResult && evalResult.confirmed && evalResult.bestTriplet) {
-      const { bestTriplet, aboveThresholdCount } = evalResult;
-      const usdLine = await getUsdLineSafe();
-      return withOptionalFooter(
-        `<b>🕒 10:20+ Confirmed (> ${CONFIRM_THRESHOLD_PCT}%)</b> (${dateStr})\n` +
-        `• Top Triplet: <code>${escapeHtmlText(bestTriplet.label)}</code>\n` +
-        `• Combined %: <code>${bestTriplet.combinedPct.toFixed(2)}%</code>\n` +
-        `• Cards &gt; ${CONFIRM_THRESHOLD_PCT}%: <code>${aboveThresholdCount}</code>`,
-        usdLine
-      );
+    try {
+      const evalResult = await fetchConfirmedTripletAbove97();
+      if (evalResult && evalResult.confirmed && evalResult.bestTriplet) {
+        const { bestTriplet, aboveThresholdCount } = evalResult;
+        const usdLine = await getUsdLineSafe();
+        return withOptionalFooter(
+          `<b>🕒 10:20+ Confirmed (&gt;${CONFIRM_THRESHOLD_PCT}%)</b> (${dateStr})\n` +
+          `• Top Triplet: <code>${escapeHtmlText(bestTriplet.label)}</code>\n` +
+          `• Combined %: <code>${bestTriplet.combinedPct.toFixed(2)}%</code>\n` +
+          `• Cards &gt; ${CONFIRM_THRESHOLD_PCT}%: <code>${aboveThresholdCount}</code>`,
+          usdLine
+        );
+      }
+    } catch (err) {
+      console.warn(`[WARN] Check #${attempt} failed: ${err.message}`);
     }
 
-    if (attempt < MAX_POLL_ATTEMPTS) {
-      console.log(`[RETRY] No card above ${CONFIRM_THRESHOLD_PCT}% yet. Waiting 5 minutes...`);
-      await sleep(POLL_INTERVAL_MS);
+    if (attempt < maxAttempts) {
+      console.log(`[RETRY] No card above ${CONFIRM_THRESHOLD_PCT}% yet. Waiting ${Math.round(intervalMs / 60_000)} minute(s)...`);
+      await sleep(intervalMs);
     }
   }
 
-  console.log(`[SKIP] Reached max poll attempts (${MAX_POLL_ATTEMPTS}) without >${CONFIRM_THRESHOLD_PCT}% confirmation.`);
+  console.log(`[SKIP] Reached max poll attempts (${maxAttempts}) without >${CONFIRM_THRESHOLD_PCT}% confirmation.`);
   return null;
 }
 
