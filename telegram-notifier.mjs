@@ -462,7 +462,8 @@ async function dumpPage(page, tag) {
 }
 
 async function clickBet(page, label) {
-  const loc = page.locator("button.btn-primary", { hasText: /^\s*Bet\s*$/ });
+  // Site shows "Bet" in an English browser but "ထိုးမည်" for the headless run (Burmese UI)
+  const loc = page.locator("button.btn-primary", { hasText: /^\s*(Bet|ထိုးမည်)\s*$/ });
   try {
     // "attached" (not "visible") so we can see whether the button exists but is hidden
     await loc.first().waitFor({ state: "attached", timeout: 20_000 });
@@ -524,6 +525,8 @@ async function fetchCardPercentagesViaPlaywright() {
 
   try {
     const context = await browser.newContext({
+      locale: "en-US",
+      extraHTTPHeaders: { "Accept-Language": "en-US,en;q=0.9" },
       userAgent:
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     });
