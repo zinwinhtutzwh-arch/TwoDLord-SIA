@@ -443,13 +443,42 @@ function parseCardPercentages(rawPayload) {
 }
 
 // Click the "Bet" button (flow: Bet #1 -> pick 12:01 -> Bet #2)
+async function dumpPage(page, tag) {
+  try {
+    const info = await page.evaluate(() => ({
+      url: location.href,
+      title: document.title,
+      text: (document.body?.innerText || "").replace(/\s+/g, " ").slice(0, 600),
+      buttons: [...document.querySelectorAll("button")]
+        .map((b) => (b.textContent || "").trim())
+        .slice(0, 20),
+      iframes: document.querySelectorAll("iframe").length
+    }));
+    console.warn(`[DUMP:${tag}] ${JSON.stringify(info)}`);
+    await page.screenshot({ path: `debug-${tag}.png`, fullPage: true });
+  } catch (e) {
+    console.warn(`[DUMP:${tag}] failed: ${e.message}`);
+  }
+}
+
 async function clickBet(page, label) {
-  const btns = page.locator("button", { hasText: /^\s*Bet\s*$/ });
-  await btns.first().waitFor({ state: "visible", timeout: 15_000 });
-  const target = btns.last();
-  await target.scrollIntoViewIfNeeded();
-  await target.click();
-  console.log(`[BET] clicked (${label}), url=${page.url()}`);
+  const loc = page.locator("button.btn-primary", { hasText: /^\s*Bet\s*$/ });
+  try {
+    // "attached" (not "visible") so we can see whether the button exists but is hidden
+    await loc.first().waitFor({ state: "attached", timeout: 20_000 });
+    console.log(`[BET:${label}] found ${await loc.count()} button(s), visible=${await loc.first().isVisible()}`);
+    const target = loc.last();
+    try {
+      await target.click({ timeout: 5_000 });
+    } catch (clickErr) {
+      console.warn(`[BET:${label}] normal click failed (${clickErr.message.split("\n")[0]}), using DOM click`);
+      await target.evaluate((el) => el.click());
+    }
+    console.log(`[BET:${label}] clicked, url=${page.url()}`);
+  } catch (err) {
+    await dumpPage(page, `bet-${label}`);
+    throw err;
+  }
 }
 
 async function select1201Slot(page, stageLabel) {
@@ -503,6 +532,7 @@ async function fetchCardPercentagesViaPlaywright() {
 
     // 1. Open twod-page and click the first "Bet" button
     await page.goto(TWOD_ENTRY_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    await page.waitForLoadState("networkidle", { timeout: 15_000 }).catch(() => {});
     await clickBet(page, "first");
 
     // 2. Wait for the 12:01 slot to appear, then select it
