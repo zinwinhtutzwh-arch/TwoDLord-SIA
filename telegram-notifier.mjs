@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { chromium } from "playwright";
 
 // --- Configuration ---
 const WORKER_1_URL = process.env.WORKER_1_URL || "https://data-sia-result.zinwinhtut-zwh.workers.dev/latest";
@@ -544,6 +543,8 @@ async function select1201Slot(page, stageLabel, slotLabel = TARGET_SLOT_LABEL) {
 }
 
 async function fetchCardPercentagesViaPlaywright() {
+  // Lazy import: only the 10:20 slot needs Playwright, so other slots still run if it is not installed
+  const { chromium } = await import("playwright");
   const browser = await chromium.launch({
     headless: true,
     args: ["--no-sandbox", "--disable-dev-shm-usage"]
