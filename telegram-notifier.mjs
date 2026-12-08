@@ -443,69 +443,71 @@ function parseCardPercentages(rawPayload) {
   return map;
 }
 
+async function clickIfVisible(locator, timeoutMs = 5000) {
+  try {
+    if ((await locator.count()) > 0) {
+      const first = locator.first();
+      await first.waitFor({ state: "visible", timeout: timeoutMs });
+      await first.click({ timeout: timeoutMs });
+      return true;
+    }
+  } catch {
+    // Continue gracefully if optional step is not present
+  }
+  return false;
+}
+
 async function fetchCardPercentagesViaPlaywright() {
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    args: ["--no-sandbox", "--disable-dev-shm-usage"]
+  });
+
   try {
     const context = await browser.newContext({
       userAgent:
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     });
     const page = await context.newPage();
+    page.setDefaultTimeout(20_000);
 
-    // 1. Go to twod-page and click "Bet" button
+    // 1. Open twod-page and click "Bet" button
     await page.goto(TWOD_ENTRY_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
-    await page.waitForTimeout(1500);
-
-    const betButton = page
-      .locator("button.btn-primary, button")
-      .filter({ hasText: /^\s*Bet\s*$/i })
-      .first();
-
-    if ((await betButton.count()) > 0) {
-      await betButton.click({ timeout: 10_000 });
-      await page.waitForTimeout(1500);
+    const betButton = page.locator("button.btn-primary, button").filter({ hasText: /^\s*Bet\s*$/i });
+    const clickedBet = await clickIfVisible(betButton, 6000);
+    if (clickedBet) {
+      await page.waitForTimeout(1200);
     }
 
-    // 2. Click "12:01 PM" slot if visible on current page
-    const slotButton = page
+    // 2. Click "12:01 PM" slot if visible
+    const slotLocator = page
       .locator("span.bet-button, button, [role='tab'], [role='option'], a, div, span")
-      .filter({ hasText: /^\s*12:01(\s*PM)?\s*$/i })
-      .first();
-
-    if ((await slotButton.count()) > 0) {
-      await slotButton.click({ timeout: 10_000 });
-      await page.waitForTimeout(1500);
+      .filter({ hasText: /^\s*12:01(\s*PM)?\s*$/i });
+    const clickedSlot = await clickIfVisible(slotLocator, 6000);
+    if (clickedSlot) {
+      await page.waitForTimeout(1200);
     }
 
-    // 3. Ensure we are on twod-bet card page
+    // 3. Navigate to twod-bet if not already there
     if (!page.url().includes("/d-page/twod-bet")) {
       await page.goto(TWOD_BET_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      await page.waitForTimeout(1200);
+    }
+
+    // Re-ensure "12:01 PM" is selected on twod-bet
+    const betPageSlotLocator = page
+      .locator("span.bet-button, button, [role='tab'], [role='option'], a, div, span")
+      .filter({ hasText: /^\s*12:01(\s*PM)?\s*$/i });
+    const clickedBetPageSlot = await clickIfVisible(betPageSlotLocator, 6000);
+    if (clickedBetPageSlot) {
       await page.waitForTimeout(1500);
     }
 
-    // Click "12:01 PM" on twod-bet as well if needed
-    const betPageSlotButton = page
-      .locator("span.bet-button, button, [role='tab'], [role='option'], a, div, span")
-      .filter({ hasText: /^\s*12:01(\s*PM)?\s*$/i })
-      .first();
+    // 4. Wait for .card.numberCard elements to render without over-strict bar requirements
+    await page.waitForSelector(".card.numberCard", { state: "attached", timeout: 25_000 });
+    await page.waitForTimeout(1500);
 
-    if ((await betPageSlotButton.count()) > 0) {
-      await betPageSlotButton.click({ timeout: 10_000 });
-      await page.waitForTimeout(2000);
-    }
-
-    // Wait for .card.numberCard and .progress-bar width style to render
-    await page.waitForFunction(
-      () => {
-        const cards = document.querySelectorAll(".card.numberCard");
-        if (cards.length < 50) return false;
-        const bars = document.querySelectorAll(".card.numberCard .progress-bar[style*='width']");
-        return bars.length > 0;
-      },
-      { timeout: 25_000 }
-    );
-
-    // 4. Extract 00-99 directly from .card.numberCard -> p.number + .progress-bar style="width: XX%;"
+    // 5. Extract 00-99 directly from .card.numberCard -> p.number + .progress-bar
     const domMapObj = await page.evaluate(() => {
       const out = {};
       for (let i = 0; i < 100; i++) {
@@ -536,10 +538,11 @@ async function fetchCardPercentagesViaPlaywright() {
         }
       }
 
-      return out;
+      return { url: window.location.href, cardCount: cards.length, map: out };
     });
 
-    return normalize00to99Map(domMapObj);
+    console.log(`[SCRAPE] url=${domMapObj.url}, cards=${domMapObj.cardCount}`);
+    return normalize00to99Map(domMapObj.map);
   } finally {
     await browser.close();
   }
