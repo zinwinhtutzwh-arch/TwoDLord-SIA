@@ -19,6 +19,10 @@ const CLEANUP_SLOT = "09:35";
 const HOLIDAY_USD_SLOT = "18:00";
 const TELEGRAM_MAX_LEN = 4000;
 
+// Time guard: if a scheduled run starts more than MAX_LATE_MINUTES after its slot time (MMT),
+// skip it. 0 / unset = guard off (manual runs, local runs).
+const MAX_LATE_MINUTES = Number.parseInt(process.env.MAX_LATE_MINUTES || "0", 10) || 0;
+
 const MONTH_MAP = {
   jan: "01", january: "01",
   feb: "02", february: "02",
@@ -264,6 +268,26 @@ async function checkHolidayOrWeekend(dateStr, nowObj = new Date()) {
   }
 
   return { isHoliday: false, reason: null };
+}
+
+function getYangonMinutesOfDay(dateObj = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Yangon",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(dateObj);
+  const h = Number(parts.find((p) => p.type === "hour").value);
+  const m = Number(parts.find((p) => p.type === "minute").value);
+  return h * 60 + m;
+}
+
+// Minutes between the slot's MMT time and now (wraps around midnight, so a run delayed
+// from the previous evening into the early morning counts as very late, not "early").
+function getMinutesLate(slot, dateObj = new Date()) {
+  const [sh, sm] = slot.split(":").map(Number);
+  const slotMin = sh * 60 + sm;
+  return (getYangonMinutesOfDay(dateObj) - slotMin + 1440) % 1440;
 }
 
 function resolveSlot() {
@@ -599,6 +623,15 @@ async function run() {
   const dateStr = getYangonDateString(nowObj);
   const lockKey = `${dateStr}_${slot}`;
   const usdHolidayLockKey = `${dateStr}_USD_${HOLIDAY_USD_SLOT}`;
+
+  if (MAX_LATE_MINUTES > 0) {
+    const lateMin = getMinutesLate(slot, nowObj);
+    if (lateMin > MAX_LATE_MINUTES) {
+      console.log(`[SKIP] Run too late for slot ${slot}: ${lateMin} min after slot time (max ${MAX_LATE_MINUTES}). Nothing sent, no lock written.`);
+      return;
+    }
+    console.log(`[GUARD] Slot ${slot} is ${lateMin} min after slot time (max ${MAX_LATE_MINUTES}).`);
+  }
 
   let sentSlots = readSentSlots(STATE_FILE);
   if (slot === CLEANUP_SLOT) {
