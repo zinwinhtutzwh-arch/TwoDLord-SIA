@@ -8,16 +8,39 @@ const SHEET_DOGET_URL = process.env.SHEET_DOGET_URL || "";
 const HOLIDAY_API_URL = process.env.HOLIDAY_API_URL || "https://api.lucky2d.com/api/holiday/GetHolidayList";
 const MARKET_HOURS_SET_URL = process.env.MARKET_HOURS_SET_URL || "https://markethours.io/market-holidays/set";
 
+// 00-99 card percentage source (JSON array/map or HTML with width: XX%)
+const CARD_PERCENT_URL = process.env.CARD_PERCENT_URL || "";
+const CONFIRM_THRESHOLD_PCT = Number(process.env.CONFIRM_THRESHOLD_PCT || "97");
+
+// Start at 10:20 Yangon time, check every 5 minutes
+const WINDOW_START_MINUTES = 10 * 60 + 20; // 10:20 = 620 mins
+const POLL_INTERVAL_MS = 5 * 60 * 1000;   // 5 minutes
+const MAX_POLL_ATTEMPTS = Number(process.env.MAX_POLL_ATTEMPTS || "24"); // up to 2 hours if run in single process
+
 const BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
 const CHAT_ID = process.env.TELEGRAM_CHAT_ID || "";
 const APP_DOWNLOAD_URL = (process.env.APP_DOWNLOAD_URL || "").trim();
 const STATE_FILE = path.resolve(process.env.STATE_FILE || "state/sent_slots.json");
 const FORCE_SEND = process.argv.includes("--force") || String(process.env.FORCE_SEND || "").toLowerCase() === "true";
 
-const VALID_SLOTS = ["09:35", "12:03", "14:05", "16:32", "18:00"];
+const VALID_SLOTS = ["09:35", "10:20", "12:03", "14:05", "16:32", "18:00"];
 const CLEANUP_SLOT = "09:35";
+const CONFIRM_97_SLOT = "10:20";
 const HOLIDAY_USD_SLOT = "18:00";
 const TELEGRAM_MAX_LEN = 4000;
+
+const SEQUENTIAL_TRIPLETS = [
+  [0, 1, 2],
+  [1, 2, 3],
+  [2, 3, 4],
+  [3, 4, 5],
+  [4, 5, 6],
+  [5, 6, 7],
+  [6, 7, 8],
+  [7, 8, 9],
+  [8, 9, 0],
+  [9, 0, 1]
+];
 
 const MONTH_MAP = {
   jan: "01", january: "01",
@@ -46,27 +69,44 @@ function isValidValue(val) {
   );
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function getYangonDateString(dateObj = new Date()) {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Yangon",
     year: "numeric",
     month: "2-digit",
     day: "2-digit"
-  }).format(dateObj); // YYYY-MM-DD
+  }).format(dateObj);
 }
 
 function getYangonYear(dateObj = new Date()) {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Yangon",
     year: "numeric"
-  }).format(dateObj); // YYYY
+  }).format(dateObj);
 }
 
 function getYangonWeekday(dateObj = new Date()) {
   return new Intl.DateTimeFormat("en-US", {
     timeZone: "Asia/Yangon",
     weekday: "short"
-  }).format(dateObj); // "Sun", "Mon", ..., "Sat"
+  }).format(dateObj);
+}
+
+function getYangonMinutesOfDay(dateObj = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Yangon",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false
+  }).formatToParts(dateObj);
+
+  const hour = Number(parts.find((p) => p.type === "hour")?.value || "0");
+  const minute = Number(parts.find((p) => p.type === "minute")?.value || "0");
+  return hour * 60 + minute;
 }
 
 function isYangonWeekend(dateObj = new Date()) {
@@ -78,19 +118,16 @@ function normalizeDateKey(rawDate, defaultYear = null) {
   if (!isValidValue(rawDate)) return null;
   const s = String(rawDate).trim();
 
-  // YYYY-MM-DD or YYYY/MM/DD
   const isoMatch = s.match(/\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b/);
   if (isoMatch) {
     return `${isoMatch[1]}-${isoMatch[2].padStart(2, "0")}-${isoMatch[3].padStart(2, "0")}`;
   }
 
-  // DD-MM-YYYY or DD/MM/YYYY
   const dmyMatch = s.match(/\b(\d{1,2})[-/](\d{1,2})[-/](\d{4})\b/);
   if (dmyMatch) {
     return `${dmyMatch[3]}-${dmyMatch[2].padStart(2, "0")}-${dmyMatch[1].padStart(2, "0")}`;
   }
 
-  // Month DD, YYYY (e.g., Dec 7, 2026 or December 10, 2026)
   const mdyTextMatch = s.match(/\b([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b/);
   if (mdyTextMatch) {
     const mm = MONTH_MAP[mdyTextMatch[1].toLowerCase()];
@@ -99,7 +136,6 @@ function normalizeDateKey(rawDate, defaultYear = null) {
     }
   }
 
-  // Month + Day without year (e.g., "Dec 7" using defaultYear)
   if (defaultYear) {
     const mdOnlyMatch = s.match(/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})\b/i);
     if (mdOnlyMatch) {
@@ -158,12 +194,9 @@ async function fetchLucky2dHolidays() {
 
 function parseMarketHoursHtml(html, fallbackYear) {
   const dates = new Set();
-
-  // Extract year if page explicitly mentions e.g. "2026"
   const yearMatch = html.match(/\b(202[4-9]|203\d)\b/);
   const activeYear = yearMatch ? yearMatch[1] : fallbackYear;
 
-  // Match each <li> block containing month & day spans like <span ...>Dec</span><span ...>7</span>
   const liMatches = html.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi);
   for (const li of liMatches) {
     const liHtml = li[1];
@@ -171,14 +204,11 @@ function parseMarketHoursHtml(html, fallbackYear) {
       .map((m) => m[1].replace(/<[^>]+>/g, "").trim());
 
     if (spanTexts.length >= 2) {
-      const monthStr = spanTexts[0];
-      const dayStr = spanTexts[1];
-      const key = normalizeDateKey(`${monthStr} ${dayStr}`, activeYear);
+      const key = normalizeDateKey(`${spanTexts[0]} ${spanTexts[1]}`, activeYear);
       if (key) dates.add(key);
     }
   }
 
-  // Fallback scan on plain text if <li> structure differs
   const plainText = html
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
@@ -322,9 +352,145 @@ async function fetchText(url) {
 
 function escapeHtmlText(str) {
   return String(str)
-    .replace(/&/g, "&")
-    .replace(/</g, "<")
-    .replace(/>/g, ">");
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+// --- 00-99 Percentage & Sequential 3-Digit Triplet Logic ---
+function parseCardPercentages(rawPayload) {
+  const map = new Map();
+  for (let n = 0; n < 100; n++) {
+    map.set(String(n).padStart(2, "0"), 0);
+  }
+
+  if (!rawPayload) return map;
+
+  if (typeof rawPayload === "object") {
+    const entries = Array.isArray(rawPayload?.cards)
+      ? rawPayload.cards
+      : Array.isArray(rawPayload?.data)
+        ? rawPayload.data
+        : Array.isArray(rawPayload)
+          ? rawPayload
+          : Object.entries(rawPayload);
+
+    if (Array.isArray(entries)) {
+      for (const item of entries) {
+        if (!item || typeof item !== "object") continue;
+        const rawNum = item.number ?? item.num ?? item.digit ?? item.key;
+        const rawPct = item.percent ?? item.pct ?? item.width ?? item.value;
+        if (rawNum !== undefined && rawPct !== undefined) {
+          const key = String(rawNum).trim().padStart(2, "0");
+          const numPct = parseFloat(String(rawPct).replace("%", "").trim());
+          if (map.has(key) && Number.isFinite(numPct)) {
+            map.set(key, numPct);
+          }
+        }
+      }
+    } else if (rawPayload && typeof rawPayload === "object") {
+      for (const [k, v] of Object.entries(rawPayload)) {
+        const key = String(k).trim().padStart(2, "0");
+        const numPct = parseFloat(String(v).replace("%", "").trim());
+        if (map.has(key) && Number.isFinite(numPct)) {
+          map.set(key, numPct);
+        }
+      }
+    }
+    return map;
+  }
+
+  const text = String(rawPayload);
+  const blockMatches = text.matchAll(/["']?(\d{2})["']?\s*[:=]\s*["']?([\d.]+)%?["']?/g);
+  for (const m of blockMatches) {
+    const key = m[1];
+    const numPct = parseFloat(m[2]);
+    if (map.has(key) && Number.isFinite(numPct)) {
+      map.set(key, numPct);
+    }
+  }
+
+  return map;
+}
+
+function evaluateLeadingDigitTriplets(cardPctMap, thresholdPct = 97) {
+  const aboveThresholdCards = [];
+  for (const [numStr, pct] of cardPctMap.entries()) {
+    if (pct > thresholdPct) {
+      aboveThresholdCards.push({ num: numStr, pct });
+    }
+  }
+
+  // Sum % by each leading digit (0 through 9), 10 cards per leading digit
+  const digitSums = new Array(10).fill(0);
+  for (let d = 0; d < 10; d++) {
+    let sum = 0;
+    for (let u = 0; u < 10; u++) {
+      const key = `${d}${u}`;
+      sum += cardPctMap.get(key) ?? 0;
+    }
+    digitSums[d] = Number(sum.toFixed(4));
+  }
+
+  // Evaluate all 10 sequential 3-digit triplets (0-1-2 through 9-0-1)
+  let bestTriplet = null;
+  for (const triplet of SEQUENTIAL_TRIPLETS) {
+    const [a, b, c] = triplet;
+    const combinedPct = Number((digitSums[a] + digitSums[b] + digitSums[c]).toFixed(4));
+    if (!bestTriplet || combinedPct > bestTriplet.combinedPct) {
+      bestTriplet = {
+        digits: triplet,
+        label: `${a}-${b}-${c}`,
+        combinedPct,
+        parts: {
+          [a]: digitSums[a],
+          [b]: digitSums[b],
+          [c]: digitSums[c]
+        }
+      };
+    }
+  }
+
+  return {
+    confirmed: aboveThresholdCards.length > 0,
+    aboveThresholdCount: aboveThresholdCards.length,
+    aboveThresholdCards,
+    digitSums,
+    bestTriplet
+  };
+}
+
+async function fetchConfirmedTripletAbove97() {
+  if (!CARD_PERCENT_URL) {
+    console.warn("[WARN] CARD_PERCENT_URL is not set; cannot verify >97% card data.");
+    return null;
+  }
+
+  const res = await fetchWithTimeout(CARD_PERCENT_URL, {
+    headers: { Accept: "application/json, text/html, */*" }
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status} from ${CARD_PERCENT_URL}`);
+
+  const contentType = res.headers.get("content-type") || "";
+  const rawBody = contentType.includes("application/json") ? await res.json() : await res.text();
+
+  let parsedPayload = rawBody;
+  if (typeof rawBody === "string") {
+    try {
+      parsedPayload = JSON.parse(rawBody);
+    } catch {
+      parsedPayload = rawBody;
+    }
+  }
+
+  const cardPctMap = parseCardPercentages(parsedPayload);
+  const result = evaluateLeadingDigitTriplets(cardPctMap, CONFIRM_THRESHOLD_PCT);
+
+  if (!result.confirmed || !result.bestTriplet) {
+    return null;
+  }
+
+  return result;
 }
 
 function formatUsdLineFromPayload(payload) {
@@ -408,11 +574,11 @@ function formatHtmlCardForTelegram(rawPayload) {
     .replace(/<\/span>/gi, " ")
     .replace(/<[^>]+>/g, "")
     .replace(/\u00a0/gi, " ")
-    .replace(/&/gi, "&")
-    .replace(/</gi, "<")
-    .replace(/>/gi, ">")
-    .replace(/"/gi, '"')
-    .replace(/'/gi, "'");
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'");
 
   const rawLines = html
     .split(/\r?\n/)
@@ -475,7 +641,46 @@ async function buildHolidayUsdMessage(dateStr) {
   return APP_DOWNLOAD_URL ? `${body}\n\n📲 App Download: ${APP_DOWNLOAD_URL}` : body;
 }
 
+async function build1020ConfirmedMessage(dateStr) {
+  const currentMinutes = getYangonMinutesOfDay(new Date());
+  if (!FORCE_SEND && currentMinutes < WINDOW_START_MINUTES) {
+    console.log(`[WAIT] Current Yangon time is before 10:20 (${currentMinutes}m < ${WINDOW_START_MINUTES}m). Skipping.`);
+    return null;
+  }
+
+  for (let attempt = 1; attempt <= MAX_POLL_ATTEMPTS; attempt++) {
+    const nowCheck = new Date();
+    const minsNow = getYangonMinutesOfDay(nowCheck);
+    console.log(`[CHECK #${attempt}] Yangon mins=${minsNow} (start=${WINDOW_START_MINUTES}), threshold >${CONFIRM_THRESHOLD_PCT}%`);
+
+    const evalResult = await fetchConfirmedTripletAbove97();
+    if (evalResult && evalResult.confirmed && evalResult.bestTriplet) {
+      const { bestTriplet, aboveThresholdCount } = evalResult;
+      const usdLine = await getUsdLineSafe();
+      return withOptionalFooter(
+        `<b>🕒 10:20+ Confirmed (> ${CONFIRM_THRESHOLD_PCT}%)</b> (${dateStr})\n` +
+        `• Top Triplet: <code>${escapeHtmlText(bestTriplet.label)}</code>\n` +
+        `• Combined %: <code>${bestTriplet.combinedPct.toFixed(2)}%</code>\n` +
+        `• Cards &gt; ${CONFIRM_THRESHOLD_PCT}%: <code>${aboveThresholdCount}</code>`,
+        usdLine
+      );
+    }
+
+    if (attempt < MAX_POLL_ATTEMPTS) {
+      console.log(`[RETRY] No card above ${CONFIRM_THRESHOLD_PCT}% yet. Waiting 5 minutes...`);
+      await sleep(POLL_INTERVAL_MS);
+    }
+  }
+
+  console.log(`[SKIP] Reached max poll attempts (${MAX_POLL_ATTEMPTS}) without >${CONFIRM_THRESHOLD_PCT}% confirmation.`);
+  return null;
+}
+
 async function buildMessage(slot, dateStr) {
+  if (slot === CONFIRM_97_SLOT) {
+    return build1020ConfirmedMessage(dateStr);
+  }
+
   if (slot === "09:35" || slot === "14:05") {
     const payload = await fetchJson(WORKER_2_URL);
     const slotKey = slot === "09:35" ? "09:30_AM" : "02:00_PM";
@@ -588,7 +793,6 @@ async function run() {
     holidayReason = holidayCheck.reason;
   }
 
-  // ပိတ်ရက် (Weekend / Holiday) မှာ 6:00 PM (18:00) ရောက်ရင် USD ဈေးတစ်ခုတည်း သီးခြားပို့မယ် (2D လုံးဝမပို့)
   if (isHoliday) {
     if (slot === HOLIDAY_USD_SLOT) {
       if (sentSlots[usdHolidayLockKey] && !FORCE_SEND) {
