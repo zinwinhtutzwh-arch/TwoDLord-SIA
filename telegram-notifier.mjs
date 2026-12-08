@@ -11,7 +11,6 @@ const MARKET_HOURS_SET_URL = process.env.MARKET_HOURS_SET_URL || "https://market
 
 const CARD_PERCENT_URL = (process.env.CARD_PERCENT_URL || "").trim();
 const TWOD_ENTRY_URL = (process.env.TWOD_ENTRY_URL || "https://lucky2d.com/d-page/twod-page").trim();
-const TWOD_BET_URL = (process.env.TWOD_BET_URL || "https://lucky2d.com/d-page/twod-bet").trim();
 const TARGET_SLOT_LABEL = (process.env.TARGET_SLOT_LABEL || "12:01 PM").trim();
 const CONFIRM_THRESHOLD_PCT = Number(process.env.CONFIRM_THRESHOLD_PCT || "97");
 
@@ -355,9 +354,9 @@ async function fetchText(url) {
 
 function escapeHtmlText(str) {
   return String(str)
-    .replace(/&/g, "&")
-    .replace(/</g, "<")
-    .replace(/>/g, ">");
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
 // --- 00-99 Percentage Parsing, Playwright Flow & Sequential 3-Digit Triplet Logic ---
@@ -443,12 +442,22 @@ function parseCardPercentages(rawPayload) {
   return map;
 }
 
+// Click the "Bet" button (flow: Bet #1 -> pick 12:01 -> Bet #2)
+async function clickBet(page, label) {
+  const btns = page.locator("button", { hasText: /^\s*Bet\s*$/ });
+  await btns.first().waitFor({ state: "visible", timeout: 15_000 });
+  const target = btns.last();
+  await target.scrollIntoViewIfNeeded();
+  await target.click();
+  console.log(`[BET] clicked (${label}), url=${page.url()}`);
+}
+
 async function select1201Slot(page, stageLabel) {
   const clickedInfo = await page.evaluate(() => {
-    const all = [...document.querySelectorAll("span, button, a, div, li")];
+    const all = [...document.querySelectorAll("span, button, a, div, li, p, label")];
     const match = all.find((el) => {
       const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
-      return txt === "12:01 PM" || txt === "12:01";
+      return /^12:01(\s?PM)?$/i.test(txt);
     });
     if (!match) {
       return { found: false, reason: "no exact 12:01 PM text node" };
@@ -464,7 +473,7 @@ async function select1201Slot(page, stageLabel) {
   });
 
   if (clickedInfo.found) {
-    await page.waitForTimeout(2000);
+    await page.waitForTimeout(1500);
     console.log(`[SLOT:${stageLabel}] clicked=${clickedInfo.tag}.${clickedInfo.className}`);
     return true;
   }
@@ -492,36 +501,35 @@ async function fetchCardPercentagesViaPlaywright() {
     const page = await context.newPage();
     page.setDefaultTimeout(20_000);
 
-    // 1. Open twod-page and click "Bet" button
+    // 1. Open twod-page and click the first "Bet" button
     await page.goto(TWOD_ENTRY_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
-    await page.waitForTimeout(1200);
+    await clickBet(page, "first");
 
-    const clickedBet = await page.evaluate(() => {
-      const btns = [...document.querySelectorAll("button")];
-      const betBtn = btns.find((b) => (b.textContent || "").trim().toLowerCase() === "bet");
-      if (!betBtn) return false;
-      betBtn.scrollIntoView({ block: "center" });
-      betBtn.click();
-      return true;
+    // 2. Wait for the 12:01 slot to appear, then select it
+    await page
+      .waitForFunction(() => (document.body?.innerText || "").includes("12:01"), null, { timeout: 15_000 })
+      .catch(() => console.warn("[SLOT] 12:01 text did not appear within 15s"));
+
+    const slotOk = await select1201Slot(page, "after-first-bet");
+    if (!slotOk) {
+      const labels = await page.evaluate(() =>
+        [...new Set((document.body?.innerText || "").match(/\d{1,2}:\d{2}\s?(AM|PM)?/gi) || [])]
+      );
+      throw new Error(`12:01 slot not found. Time labels on page: ${labels.join(", ") || "none"}`);
+    }
+
+    // 3. Click the second "Bet" button
+    await clickBet(page, "second");
+    await page.waitForURL(/\/d-page\/twod-bet/, { timeout: 15_000 }).catch(() => {
+      console.warn(`[BET] URL did not change to twod-bet, current=${page.url()}`);
     });
-    if (clickedBet) {
-      await page.waitForTimeout(1500);
-    }
-
-    // 2. Select "12:01 PM" slot if present
-    await select1201Slot(page, "entry");
-
-    // 3. Ensure we are on twod-bet card page, then select "12:01 PM" there as well
-    if (!page.url().includes("/d-page/twod-bet")) {
-      await page.goto(TWOD_BET_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
-      await page.waitForTimeout(1200);
-    }
-
-    await select1201Slot(page, "bet-page");
 
     // 4. Wait for .card.numberCard elements and percentage widths to render
     await page.waitForSelector(".card.numberCard", { state: "attached", timeout: 25_000 });
-    await page.waitForTimeout(1500);
+    await page
+      .waitForSelector('.progress-bar[style*="width"]', { state: "attached", timeout: 15_000 })
+      .catch(() => console.warn("[SCRAPE] progress-bar width never appeared"));
+    await page.waitForTimeout(1000);
 
     // 5. Extract 00-99 directly from .card.numberCard -> p.number + .progress-bar
     const domMapObj = await page.evaluate(() => {
@@ -741,11 +749,12 @@ function formatHtmlCardForTelegram(rawPayload) {
     .replace(/<\/span>/gi, " ")
     .replace(/<[^>]+>/g, "")
     .replace(/\u00a0/gi, " ")
-    .replace(/&/gi, "&")
-    .replace(/</gi, "<")
-    .replace(/>/gi, ">")
-    .replace(/"/gi, '"')
-    .replace(/'/gi, "'");
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&amp;/gi, "&");
 
   const rawLines = html
     .split(/\r?\n/)
