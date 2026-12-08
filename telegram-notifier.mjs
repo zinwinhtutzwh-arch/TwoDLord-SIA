@@ -496,14 +496,18 @@ async function clickBet(page, label) {
   }
 }
 
-async function select1201Slot(page, stageLabel) {
-  const clickedInfo = await page.evaluate(() => {
+async function select1201Slot(page, stageLabel, slotLabel = TARGET_SLOT_LABEL) {
+  const clickedInfo = await page.evaluate((wanted) => {
+    const norm = (v) => String(v || "").replace(/\s+/g, "").replace(/^0/, "").toLowerCase();
+    const wantedNorm = norm(wanted);
+    const wantedBare = wantedNorm.replace(/(am|pm)$/, "");
     const all = [...document.querySelectorAll("span, button, a, div, li, p, label")];
     // The results table on the page also contains "12:01 PM" (earlier in the DOM).
     // The slot picker (modal) is appended later, so take the LAST visible match.
     const candidates = all.filter((el) => {
       const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
-      return /^12:01(\s?PM)?$/i.test(txt) && el.getClientRects().length > 0;
+      const n = norm(txt);
+      return (n === wantedNorm || n === wantedBare) && el.getClientRects().length > 0;
     });
     const match = candidates[candidates.length - 1];
     if (!match) {
@@ -519,7 +523,7 @@ async function select1201Slot(page, stageLabel) {
       parentClass: match.parentElement?.className || "",
       outerHTML: (match.outerHTML || "").slice(0, 200)
     };
-  });
+  }, slotLabel);
 
   if (clickedInfo.found) {
     await page.waitForTimeout(1500);
@@ -529,12 +533,13 @@ async function select1201Slot(page, stageLabel) {
     return true;
   }
 
-  const snippet = await page.evaluate(() => {
+  const snippet = await page.evaluate((w) => {
     const bodyText = document.body?.innerText || "";
-    const idx = bodyText.indexOf("12:01");
-    return idx === -1 ? "12:01 not in bodyText" : bodyText.slice(Math.max(0, idx - 40), idx + 60);
-  });
-  console.warn(`[SLOT:${stageLabel}] 12:01 not clicked (${clickedInfo.reason}), near="${snippet}"`);
+    const key = w.split(" ")[0];
+    const idx = bodyText.indexOf(key);
+    return idx === -1 ? `${key} not in bodyText` : bodyText.slice(Math.max(0, idx - 40), idx + 60);
+  }, slotLabel);
+  console.warn(`[SLOT:${stageLabel}] ${slotLabel} not clicked (${clickedInfo.reason}), near="${snippet}"`);
   return false;
 }
 
@@ -561,15 +566,15 @@ async function fetchCardPercentagesViaPlaywright() {
 
     // 2. Wait for the 12:01 slot to appear, then select it
     await page
-      .waitForFunction(() => (document.body?.innerText || "").includes("12:01"), null, { timeout: 15_000 })
-      .catch(() => console.warn("[SLOT] 12:01 text did not appear within 15s"));
+      .waitForFunction((t) => (document.body?.innerText || "").includes(t), TARGET_SLOT_LABEL.split(" ")[0], { timeout: 15_000 })
+      .catch(() => console.warn(`[SLOT] ${TARGET_SLOT_LABEL} text did not appear within 15s`));
 
-    const slotOk = await select1201Slot(page, "after-first-bet");
+    const slotOk = await select1201Slot(page, "after-first-bet", TARGET_SLOT_LABEL);
     if (!slotOk) {
       const labels = await page.evaluate(() =>
         [...new Set((document.body?.innerText || "").match(/\d{1,2}:\d{2}\s?(AM|PM)?/gi) || [])]
       );
-      throw new Error(`12:01 slot not found. Time labels on page: ${labels.join(", ") || "none"}`);
+      throw new Error(`${TARGET_SLOT_LABEL} slot not found. Time labels on page: ${labels.join(", ") || "none"}`);
     }
 
     // 3. Click the second "Bet" button
