@@ -1,0 +1,68 @@
+name: Test Lucky2D Card Pct (Python)
+
+# Manual test only. Does NOT send Telegram messages and does NOT touch state/sent_slots.json.
+# Put this file at .github/workflows/test-lucky2d-python.yml
+# and put test_lucky2d_card_pct.py at the repo root.
+
+on:
+  workflow_dispatch:
+    inputs:
+      label:
+        description: "Lucky2D time slot to read"
+        required: true
+        default: "04:30 PM"
+        type: choice
+        options:
+          - "04:30 PM"
+          - "12:01 PM"
+      no_fallback:
+        description: "true = do NOT goto twod-bet if the second Bet does not navigate (shows the real behaviour)"
+        required: true
+        default: "true"
+        type: choice
+        options:
+          - "true"
+          - "false"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Playwright and Chromium
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
+
+      - name: Show runner time (UTC and Yangon)
+        run: |
+          date -u
+          TZ=Asia/Yangon date
+
+      - name: Run Python test
+        env:
+          LABEL: ${{ inputs.label }}
+          NO_FALLBACK: ${{ inputs.no_fallback }}
+        run: |
+          extra=""
+          if [ "$NO_FALLBACK" = "true" ]; then extra="--no-fallback"; fi
+          python test_lucky2d_card_pct.py --headless $extra --label "$LABEL"
+
+      - name: Upload screenshots and network logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: out_lucky2d
+          path: out_lucky2d/
+          if-no-files-found: warn
