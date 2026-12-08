@@ -444,38 +444,23 @@ function parseCardPercentages(rawPayload) {
 }
 
 async function select1201Slot(page, stageLabel) {
-  const candidates = page
-    .locator("span.bet-button, button, [role='tab'], [role='option'], a, div, span")
-    .filter({ hasText: /12:01/i });
-
-  const count = await candidates.count();
-  for (let i = 0; i < count; i++) {
-    const item = candidates.nth(i);
-    try {
-      if (!(await item.isVisible())) continue;
-      const cls = (await item.getAttribute("class")) || "";
-      const txt = ((await item.innerText()) || "").replace(/\s+/g, " ").trim();
-      if (txt.length > 25) continue;
-
-      if (!/\bactive\b/i.test(cls)) {
-        await item.click({ timeout: 6000 });
-        await page.waitForTimeout(1500);
-      }
-
-      const activeSlotText = await page.evaluate(() => {
-        const activeEl =
-          document.querySelector(".bet-button.active, .active .bet-button, [class*='active']");
-        return (activeEl?.textContent || "").replace(/\s+/g, " ").trim();
-      });
-      console.log(`[SLOT:${stageLabel}] clicked="${txt}", active="${activeSlotText}"`);
-      return true;
-    } catch {
-      // Try next matching element
+  const slotBtn = page.locator("span.bet-button", { hasText: /12:01\s*PM/i }).first();
+  try {
+    await slotBtn.waitFor({ state: "attached", timeout: 8000 });
+    await slotBtn.scrollIntoViewIfNeeded();
+    const cls = (await slotBtn.getAttribute("class")) || "";
+    if (!/\bactive\b/i.test(cls)) {
+      await slotBtn.click({ force: true, timeout: 6000 });
+      await page.waitForTimeout(2000);
     }
+    const updatedCls = (await slotBtn.getAttribute("class")) || "";
+    const txt = ((await slotBtn.textContent()) || "").replace(/\s+/g, " ").trim();
+    console.log(`[SLOT:${stageLabel}] label="${txt}", active=${/\bactive\b/i.test(updatedCls)}`);
+    return true;
+  } catch (err) {
+    console.warn(`[SLOT:${stageLabel}] 12:01 PM span.bet-button not found/clickable (${err.message})`);
+    return false;
   }
-
-  console.warn(`[SLOT:${stageLabel}] Could not find visible 12:01 slot element`);
-  return false;
 }
 
 async function fetchCardPercentagesViaPlaywright() {
@@ -496,16 +481,21 @@ async function fetchCardPercentagesViaPlaywright() {
     await page.goto(TWOD_ENTRY_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
     await page.waitForTimeout(1200);
 
-    const betButton = page.locator("button.btn-primary, button").filter({ hasText: /bet/i }).first();
-    if ((await betButton.count()) > 0 && (await betButton.isVisible())) {
-      await betButton.click({ timeout: 8000 });
-      await page.waitForTimeout(1500);
+    const betButton = page.locator("button.btn-primary, button").filter({ hasText: /^\s*Bet\s*$/i }).first();
+    if ((await betButton.count()) > 0) {
+      try {
+        await betButton.scrollIntoViewIfNeeded();
+        await betButton.click({ force: true, timeout: 8000 });
+        await page.waitForTimeout(1500);
+      } catch {
+        // Proceed even if Bet button is not shown directly on this view
+      }
     }
 
-    // 2. Select "12:01 PM" on current page
+    // 2. Select "12:01 PM" slot if present
     await select1201Slot(page, "entry");
 
-    // 3. Navigate to twod-bet if not already there, then select "12:01 PM" there too
+    // 3. Ensure we are on twod-bet card page, then select "12:01 PM" there as well
     if (!page.url().includes("/d-page/twod-bet")) {
       await page.goto(TWOD_BET_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
       await page.waitForTimeout(1200);
@@ -513,9 +503,23 @@ async function fetchCardPercentagesViaPlaywright() {
 
     await select1201Slot(page, "bet-page");
 
-    // 4. Wait for .card.numberCard elements to render
+    // 4. Wait for .card.numberCard elements and percentage widths to render
     await page.waitForSelector(".card.numberCard", { state: "attached", timeout: 25_000 });
-    await page.waitForTimeout(1500);
+    try {
+      await page.waitForFunction(
+        () => {
+          const bars = [...document.querySelectorAll(".card.numberCard .progress-bar")];
+          return bars.some((b) => {
+            const m = (b.getAttribute("style") || "").match(/width\s*:\s*([\d.]+)\s*%/i);
+            return m && parseFloat(m[1]) > 0;
+          });
+        },
+        { timeout: 10_000 }
+      );
+    } catch {
+      // Proceed to evaluate whatever width values are currently present
+    }
+    await page.waitForTimeout(1000);
 
     // 5. Extract 00-99 directly from .card.numberCard -> p.number + .progress-bar
     const domMapObj = await page.evaluate(() => {
