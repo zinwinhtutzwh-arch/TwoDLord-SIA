@@ -76,6 +76,7 @@ jobs:
           MARKET_HOURS_SET_URL: ${{ secrets.MARKET_HOURS_SET_URL }}
           APP_DOWNLOAD_URL: ${{ secrets.APP_DOWNLOAD_URL }}
           STATE_FILE: state/sent_slots.json
+          MAX_LATE_MINUTES: ${{ github.event_name == 'schedule' && '120' || '0' }}
         run: |
           if [ "${{ inputs.force }}" = "true" ]; then
             node telegram-notifier.mjs --slot "$SLOT" --force
