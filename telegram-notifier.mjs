@@ -477,6 +477,19 @@ async function clickBet(page, label) {
       await target.evaluate((el) => el.click());
     }
     console.log(`[BET:${label}] clicked, url=${page.url()}`);
+    if (label === "second") {
+      await page.waitForTimeout(800);
+      const snap = await page.evaluate(() => ({
+        url: location.href,
+        slots: [...document.querySelectorAll(".bet-button")].map(
+          (el) => `${(el.textContent || "").trim()}:${String(el.className).replace("ng-star-inserted", "").trim()}`
+        ),
+        alerts: [...document.querySelectorAll(".toast, .toast-message, .alert, [role=alert], .swal2-popup, .snackbar")]
+          .map((el) => (el.textContent || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean)
+      }));
+      console.log(`[BET:second] after-click ${JSON.stringify(snap)}`);
+    }
   } catch (err) {
     await dumpPage(page, `bet-${label}`);
     throw err;
