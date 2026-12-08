@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { chromium } from "playwright";
 
 // --- Configuration ---
 const WORKER_1_URL = process.env.WORKER_1_URL || "https://data-sia-result.zinwinhtut-zwh.workers.dev/latest";
@@ -9,9 +10,12 @@ const HOLIDAY_API_URL = process.env.HOLIDAY_API_URL || "https://api.lucky2d.com/
 const MARKET_HOURS_SET_URL = process.env.MARKET_HOURS_SET_URL || "https://markethours.io/market-holidays/set";
 
 const CARD_PERCENT_URL = (process.env.CARD_PERCENT_URL || "").trim();
+const TWOD_ENTRY_URL = (process.env.TWOD_ENTRY_URL || "https://lucky2d.com/d-page/twod-page").trim();
+const TWOD_BET_URL = (process.env.TWOD_BET_URL || "https://lucky2d.com/d-page/twod-bet").trim();
+const TARGET_SLOT_LABEL = (process.env.TARGET_SLOT_LABEL || "12:01 PM").trim();
 const CONFIRM_THRESHOLD_PCT = Number(process.env.CONFIRM_THRESHOLD_PCT || "97");
 
-// Start at 10:20 Yangon time, check every 10 minutes up to 10 attempts by default
+// Start at 10:20 Yangon time, poll every 10 minutes up to 10 attempts by default
 const WINDOW_START_MINUTES = 10 * 60 + 20; // 10:20 = 620 mins
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || String(10 * 60 * 1000));
 const MAX_POLL_ATTEMPTS = Number(process.env.MAX_POLL_ATTEMPTS || "10");
@@ -351,12 +355,12 @@ async function fetchText(url) {
 
 function escapeHtmlText(str) {
   return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+    .replace(/&/g, "&")
+    .replace(/</g, "<")
+    .replace(/>/g, ">");
 }
 
-// --- 00-99 Percentage Parsing & Sequential 3-Digit Triplet Logic ---
+// --- 00-99 Percentage Parsing, Playwright Flow & Sequential 3-Digit Triplet Logic ---
 function normalize00to99Map(rawMap = {}) {
   const map = new Map();
   for (let n = 0; n < 100; n++) {
@@ -372,44 +376,62 @@ function normalize00to99Map(rawMap = {}) {
   return map;
 }
 
-function parseCardPercentages(rawPayload) {
-  const map = normalize00to99Map({});
-  if (!rawPayload) return map;
+function extract00to99FromObject(obj) {
+  if (!obj || typeof obj !== "object") return null;
 
-  if (typeof rawPayload === "object") {
-    const nested =
-      rawPayload?.cards ??
-      rawPayload?.percentages ??
-      rawPayload?.card_percentages ??
-      rawPayload?.data;
+  const candidate =
+    obj?.cards ??
+    obj?.percentages ??
+    obj?.card_percentages ??
+    obj?.twod_cards ??
+    obj?.data;
 
-    if (Array.isArray(nested)) {
-      for (const item of nested) {
-        if (!item || typeof item !== "object") continue;
-        const rawNum = item.number ?? item.num ?? item.digit ?? item.key ?? item.card;
-        const rawPct = item.percent ?? item.pct ?? item.width ?? item.value ?? item.rate;
-        if (rawNum !== undefined && rawPct !== undefined) {
-          const key = String(rawNum).trim().padStart(2, "0");
-          const numPct = parseFloat(String(rawPct).replace("%", "").trim());
-          if (map.has(key) && Number.isFinite(numPct)) {
-            map.set(key, numPct);
-          }
+  if (Array.isArray(candidate)) {
+    let found = 0;
+    const temp = {};
+    for (const item of candidate) {
+      if (!item || typeof item !== "object") continue;
+      const numRaw = item.number ?? item.num ?? item.digit ?? item.key ?? item.card;
+      const pctRaw = item.percent ?? item.pct ?? item.width ?? item.value ?? item.rate;
+      if (numRaw !== undefined && pctRaw !== undefined) {
+        const key = String(numRaw).trim().padStart(2, "0");
+        const val = parseFloat(String(pctRaw).replace("%", "").trim());
+        if (/^(0\d|[1-9]\d)$/.test(key) && Number.isFinite(val)) {
+          temp[key] = val;
+          found++;
         }
       }
-      return map;
     }
-
-    const dictSource = nested && typeof nested === "object" ? nested : rawPayload;
-    for (const [k, v] of Object.entries(dictSource)) {
-      const key = String(k).trim().padStart(2, "0");
-      const numPct = parseFloat(String(v).replace("%", "").trim());
-      if (map.has(key) && Number.isFinite(numPct)) {
-        map.set(key, numPct);
-      }
-    }
-    return map;
+    if (found >= 10) return normalize00to99Map(temp);
   }
 
+  const dict = candidate && typeof candidate === "object" && !Array.isArray(candidate) ? candidate : obj;
+  let count = 0;
+  const temp = {};
+  for (const [k, v] of Object.entries(dict)) {
+    const key = String(k).trim().padStart(2, "0");
+    if (/^(0\d|[1-9]\d)$/.test(key)) {
+      const val = parseFloat(String(v).replace("%", "").trim());
+      if (Number.isFinite(val)) {
+        temp[key] = val;
+        count++;
+      }
+    }
+  }
+  if (count >= 10) return normalize00to99Map(temp);
+
+  return null;
+}
+
+function parseCardPercentages(rawPayload) {
+  if (!rawPayload) return normalize00to99Map({});
+
+  if (typeof rawPayload === "object") {
+    const extracted = extract00to99FromObject(rawPayload);
+    if (extracted) return extracted;
+  }
+
+  const map = normalize00to99Map({});
   const text = String(rawPayload);
   for (const m of text.matchAll(/["']?(\d{2})["']?\s*[:=]\s*["']?([\d.]+)%?["']?/g)) {
     const key = m[1];
@@ -418,8 +440,141 @@ function parseCardPercentages(rawPayload) {
       map.set(key, numPct);
     }
   }
-
   return map;
+}
+
+async function fetchCardPercentagesViaPlaywright() {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    const context = await browser.newContext({
+      userAgent:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    });
+    const page = await context.newPage();
+
+    let capturedMap = null;
+
+    page.on("response", async (res) => {
+      try {
+        const ct = (res.headers()["content-type"] || "").toLowerCase();
+        if (!ct.includes("application/json")) return;
+        const json = await res.json();
+        const foundMap = extract00to99FromObject(json);
+        if (foundMap) {
+          capturedMap = foundMap;
+        }
+      } catch {
+        // Ignore non-JSON or unrelated responses
+      }
+    });
+
+    // 1. Go to twod-page and click "Bet" button
+    await page.goto(TWOD_ENTRY_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
+    await page.waitForTimeout(1500);
+
+    const betButton = page
+      .locator("button.btn-primary, button")
+      .filter({ hasText: /^\s*Bet\s*$/i })
+      .first();
+
+    if ((await betButton.count()) > 0) {
+      await betButton.click({ timeout: 10_000 });
+      await page.waitForTimeout(1500);
+    }
+
+    // 2. Click "12:01 PM" slot if visible on current page
+    const slotButton = page
+      .locator("span.bet-button, button, [role='tab'], [role='option'], a, div, span")
+      .filter({ hasText: /^\s*12:01(\s*PM)?\s*$/i })
+      .first();
+
+    if ((await slotButton.count()) > 0) {
+      await slotButton.click({ timeout: 10_000 });
+      await page.waitForTimeout(1500);
+    }
+
+    // 3. Ensure we are on twod-bet card page
+    if (!page.url().includes("/d-page/twod-bet")) {
+      await page.goto(TWOD_BET_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      await page.waitForTimeout(1500);
+    }
+
+    // Click "12:01 PM" on twod-bet as well if needed
+    const betPageSlotButton = page
+      .locator("span.bet-button, button, [role='tab'], [role='option'], a, div, span")
+      .filter({ hasText: /^\s*12:01(\s*PM)?\s*$/i })
+      .first();
+
+    if ((await betPageSlotButton.count()) > 0) {
+      await betPageSlotButton.click({ timeout: 10_000 });
+      await page.waitForTimeout(1500);
+    }
+
+    await page.waitForFunction(
+      () => {
+        const txt = document.body?.innerText || "";
+        return txt.includes("00") && txt.includes("99");
+      },
+      { timeout: 20_000 }
+    );
+
+    if (capturedMap) {
+      return capturedMap;
+    }
+
+    // 4. Extract 00-99 card percentages from rendered DOM
+    const domMapObj = await page.evaluate(() => {
+      const out = {};
+      for (let i = 0; i < 100; i++) {
+        out[String(i).padStart(2, "0")] = 0;
+      }
+
+      const nodes = [...document.querySelectorAll("*")];
+      for (const el of nodes) {
+        const directText = [...el.childNodes]
+          .filter((n) => n.nodeType === Node.TEXT_NODE)
+          .map((n) => n.textContent.trim())
+          .join(" ")
+          .trim();
+
+        if (!/^(0\d|[1-9]\d)$/.test(directText)) continue;
+
+        const key = directText;
+        const cardBox =
+          el.closest("[class*='card'], [class*='item'], [class*='box'], [class*='number'], li, tr") ||
+          el.parentElement;
+        if (!cardBox) continue;
+
+        let pct = null;
+        const styledEls = [cardBox, ...cardBox.querySelectorAll("[style]")];
+        for (const sEl of styledEls) {
+          const styleAttr = sEl.getAttribute?.("style") || "";
+          const m = styleAttr.match(/width\s*:\s*([\d.]+)\s*%/i);
+          if (m) {
+            pct = parseFloat(m[1]);
+            break;
+          }
+        }
+
+        if (pct === null) {
+          const textMatch = (cardBox.innerText || "").match(/([\d.]+)\s*%/);
+          if (textMatch) {
+            pct = parseFloat(textMatch[1]);
+          }
+        }
+
+        if (pct !== null && Number.isFinite(pct)) {
+          out[key] = pct;
+        }
+      }
+
+      return out;
+    });
+
+    return normalize00to99Map(domMapObj);
+  } finally {
+    await browser.close();
+  }
 }
 
 async function fetchCardPercentagesMap() {
@@ -429,9 +584,8 @@ async function fetchCardPercentagesMap() {
     });
     if (!res.ok) throw new Error(`HTTP ${res.status} from ${CARD_PERCENT_URL}`);
 
-    const contentType = res.headers.get("content-type") || "";
-    const rawBody = contentType.includes("application/json") ? await res.json() : await res.text();
-
+    const ct = res.headers.get("content-type") || "";
+    const rawBody = ct.includes("application/json") ? await res.json() : await res.text();
     if (typeof rawBody === "string") {
       try {
         return parseCardPercentages(JSON.parse(rawBody));
@@ -442,21 +596,7 @@ async function fetchCardPercentagesMap() {
     return parseCardPercentages(rawBody);
   }
 
-  // Fallback to existing workers if CARD_PERCENT_URL is not separately provided
-  try {
-    const w2 = await fetchJson(WORKER_2_URL);
-    const parsedW2 = parseCardPercentages(w2);
-    if ([...parsedW2.values()].some((v) => v > 0)) return parsedW2;
-  } catch {
-    // Ignore and try WORKER_1_URL
-  }
-
-  try {
-    const w1 = await fetchJson(WORKER_1_URL);
-    return parseCardPercentages(w1);
-  } catch {
-    return null;
-  }
+  return fetchCardPercentagesViaPlaywright();
 }
 
 function evaluateLeadingDigitTriplets(cardPctMap, thresholdPct = 97) {
@@ -507,11 +647,6 @@ function evaluateLeadingDigitTriplets(cardPctMap, thresholdPct = 97) {
 
 async function fetchConfirmedTripletAbove97() {
   const cardPctMap = await fetchCardPercentagesMap();
-  if (!cardPctMap) {
-    console.warn("[WARN] No 00-99 percentage source available to verify >97% card data.");
-    return null;
-  }
-
   const result = evaluateLeadingDigitTriplets(cardPctMap, CONFIRM_THRESHOLD_PCT);
   if (!result.confirmed || !result.bestTriplet) {
     return null;
@@ -600,11 +735,11 @@ function formatHtmlCardForTelegram(rawPayload) {
     .replace(/<\/span>/gi, " ")
     .replace(/<[^>]+>/g, "")
     .replace(/\u00a0/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'");
+    .replace(/&/gi, "&")
+    .replace(/</gi, "<")
+    .replace(/>/gi, ">")
+    .replace(/"/gi, '"')
+    .replace(/'/gi, "'");
 
   const rawLines = html
     .split(/\r?\n/)
@@ -681,7 +816,7 @@ async function build1020ConfirmedMessage(dateStr) {
     const nowCheck = new Date();
     const minsNow = getYangonMinutesOfDay(nowCheck);
     console.log(
-      `[CHECK #${attempt}/${maxAttempts}] Yangon mins=${minsNow} (start=${WINDOW_START_MINUTES}), threshold >${CONFIRM_THRESHOLD_PCT}%`
+      `[CHECK #${attempt}/${maxAttempts}] Yangon mins=${minsNow} (start=${WINDOW_START_MINUTES}), slot=${TARGET_SLOT_LABEL}, threshold >${CONFIRM_THRESHOLD_PCT}%`
     );
 
     try {
@@ -690,10 +825,10 @@ async function build1020ConfirmedMessage(dateStr) {
         const { bestTriplet, aboveThresholdCount } = evalResult;
         const usdLine = await getUsdLineSafe();
         return withOptionalFooter(
-          `<b>🕒 10:20+ Confirmed (&gt;${CONFIRM_THRESHOLD_PCT}%)</b> (${dateStr})\n` +
+          `<b>🕒 10:20+ Confirmed (${escapeHtmlText(TARGET_SLOT_LABEL)}, >${CONFIRM_THRESHOLD_PCT}%)</b> (${dateStr})\n` +
           `• Top Triplet: <code>${escapeHtmlText(bestTriplet.label)}</code>\n` +
           `• Combined %: <code>${bestTriplet.combinedPct.toFixed(2)}%</code>\n` +
-          `• Cards &gt; ${CONFIRM_THRESHOLD_PCT}%: <code>${aboveThresholdCount}</code>`,
+          `• Cards > ${CONFIRM_THRESHOLD_PCT}%: <code>${aboveThresholdCount}</code>`,
           usdLine
         );
       }
