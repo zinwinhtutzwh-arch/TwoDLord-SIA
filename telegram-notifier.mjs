@@ -452,22 +452,6 @@ async function fetchCardPercentagesViaPlaywright() {
     });
     const page = await context.newPage();
 
-    let capturedMap = null;
-
-    page.on("response", async (res) => {
-      try {
-        const ct = (res.headers()["content-type"] || "").toLowerCase();
-        if (!ct.includes("application/json")) return;
-        const json = await res.json();
-        const foundMap = extract00to99FromObject(json);
-        if (foundMap) {
-          capturedMap = foundMap;
-        }
-      } catch {
-        // Ignore non-JSON or unrelated responses
-      }
-    });
-
     // 1. Go to twod-page and click "Bet" button
     await page.goto(TWOD_ENTRY_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
     await page.waitForTimeout(1500);
@@ -507,64 +491,48 @@ async function fetchCardPercentagesViaPlaywright() {
 
     if ((await betPageSlotButton.count()) > 0) {
       await betPageSlotButton.click({ timeout: 10_000 });
-      await page.waitForTimeout(1500);
+      await page.waitForTimeout(2000);
     }
 
+    // Wait for .card.numberCard and .progress-bar width style to render
     await page.waitForFunction(
       () => {
-        const txt = document.body?.innerText || "";
-        return txt.includes("00") && txt.includes("99");
+        const cards = document.querySelectorAll(".card.numberCard");
+        if (cards.length < 50) return false;
+        const bars = document.querySelectorAll(".card.numberCard .progress-bar[style*='width']");
+        return bars.length > 0;
       },
-      { timeout: 20_000 }
+      { timeout: 25_000 }
     );
 
-    if (capturedMap) {
-      return capturedMap;
-    }
-
-    // 4. Extract 00-99 card percentages from rendered DOM
+    // 4. Extract 00-99 directly from .card.numberCard -> p.number + .progress-bar style="width: XX%;"
     const domMapObj = await page.evaluate(() => {
       const out = {};
       for (let i = 0; i < 100; i++) {
         out[String(i).padStart(2, "0")] = 0;
       }
 
-      const nodes = [...document.querySelectorAll("*")];
-      for (const el of nodes) {
-        const directText = [...el.childNodes]
-          .filter((n) => n.nodeType === Node.TEXT_NODE)
-          .map((n) => n.textContent.trim())
-          .join(" ")
-          .trim();
+      const cards = document.querySelectorAll(".card.numberCard");
+      for (const card of cards) {
+        const numEl = card.querySelector("p.number");
+        const rawNum = (numEl?.textContent || "").trim();
+        if (!/^(0\d|[1-9]\d)$/.test(rawNum)) continue;
 
-        if (!/^(0\d|[1-9]\d)$/.test(directText)) continue;
-
-        const key = directText;
-        const cardBox =
-          el.closest("[class*='card'], [class*='item'], [class*='box'], [class*='number'], li, tr") ||
-          el.parentElement;
-        if (!cardBox) continue;
-
-        let pct = null;
-        const styledEls = [cardBox, ...cardBox.querySelectorAll("[style]")];
-        for (const sEl of styledEls) {
-          const styleAttr = sEl.getAttribute?.("style") || "";
+        const barEl = card.querySelector(".progress-bar");
+        let pct = 0;
+        if (barEl) {
+          const styleAttr = barEl.getAttribute("style") || "";
           const m = styleAttr.match(/width\s*:\s*([\d.]+)\s*%/i);
           if (m) {
             pct = parseFloat(m[1]);
-            break;
+          } else {
+            const ariaNow = parseFloat(barEl.getAttribute("aria-valuenow") || "");
+            if (Number.isFinite(ariaNow)) pct = ariaNow;
           }
         }
 
-        if (pct === null) {
-          const textMatch = (cardBox.innerText || "").match(/([\d.]+)\s*%/);
-          if (textMatch) {
-            pct = parseFloat(textMatch[1]);
-          }
-        }
-
-        if (pct !== null && Number.isFinite(pct)) {
-          out[key] = pct;
+        if (Number.isFinite(pct)) {
+          out[rawNum] = pct;
         }
       }
 
