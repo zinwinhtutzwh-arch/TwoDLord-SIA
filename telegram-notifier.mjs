@@ -10,6 +10,7 @@ const MARKET_HOURS_SET_URL = process.env.MARKET_HOURS_SET_URL || "https://market
 
 const CARD_PERCENT_URL = (process.env.CARD_PERCENT_URL || "").trim();
 const TWOD_ENTRY_URL = (process.env.TWOD_ENTRY_URL || "https://lucky2d.com/d-page/twod-page").trim();
+const TWOD_BET_URL = (process.env.TWOD_BET_URL || "https://lucky2d.com/d-page/twod-bet").trim();
 const TARGET_SLOT_LABEL = (process.env.TARGET_SLOT_LABEL || "12:01 PM").trim();
 const CONFIRM_THRESHOLD_PCT = Number(process.env.CONFIRM_THRESHOLD_PCT || "97");
 
@@ -557,8 +558,39 @@ async function fetchCardPercentagesViaPlaywright() {
       userAgent:
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     });
-    const page = await context.newPage();
+    let page = await context.newPage();
     page.setDefaultTimeout(20_000);
+
+    // --- Diagnostics: extra tabs, JS/console errors, failed requests, XHR/fetch calls ---
+    let netCount = 0;
+    const attachDiagnostics = (p, tag) => {
+      p.on("pageerror", (e) => console.warn(`[JS-ERROR:${tag}] ${String(e.message).slice(0, 200)}`));
+      p.on("console", (m) => {
+        if (m.type() === "error") console.warn(`[CONSOLE:${tag}] ${m.text().slice(0, 200)}`);
+      });
+      p.on("requestfailed", (r) =>
+        console.warn(`[REQ-FAILED:${tag}] ${r.method()} ${r.url().slice(0, 150)} ${r.failure()?.errorText || ""}`)
+      );
+      p.on("response", async (r) => {
+        const type = r.request().resourceType();
+        if ((type !== "xhr" && type !== "fetch") || netCount >= 40) return;
+        netCount++;
+        let snippet = "";
+        try {
+          if ((r.headers()["content-type"] || "").includes("json")) {
+            snippet = (await r.text()).replace(/\s+/g, " ").slice(0, 160);
+          }
+        } catch {
+          // body not available
+        }
+        console.log(`[NET:${tag}] ${r.status()} ${r.request().method()} ${r.url().slice(0, 150)} ${snippet}`);
+      });
+    };
+    attachDiagnostics(page, "main");
+    context.on("page", (p) => {
+      console.log(`[PAGE] new tab opened: ${p.url()}`);
+      attachDiagnostics(p, "new");
+    });
 
     // 1. Open twod-page and click the first "Bet" button
     await page.goto(TWOD_ENTRY_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
@@ -580,10 +612,30 @@ async function fetchCardPercentagesViaPlaywright() {
 
     // 3. Click the second "Bet" button
     await clickBet(page, "second");
-    await page.waitForURL(/\/d-page\/twod-bet/, { timeout: 15_000 }).catch(async () => {
-      console.warn(`[BET] URL did not change to twod-bet, current=${page.url()}`);
-      await dumpPage(page, "after-second-bet");
-    });
+    const navigated = await page
+      .waitForURL(/\/d-page\/twod-bet/, { timeout: 12_000 })
+      .then(() => true)
+      .catch(() => false);
+
+    if (!navigated) {
+      const tabs = context.pages();
+      console.warn(`[BET] URL did not change to twod-bet, current=${page.url()}, tabs=${tabs.length}`);
+      const betTab = tabs.find((t) => /\/d-page\/twod-bet/.test(t.url()));
+      if (betTab) {
+        console.log("[BET] twod-bet is open in another tab, switching to it");
+        page = betTab;
+      } else {
+        await dumpPage(page, "after-second-bet");
+        const keys = await page
+          .evaluate(() => ({ local: Object.keys(localStorage), session: Object.keys(sessionStorage) }))
+          .catch(() => null);
+        console.log(`[STORAGE] ${JSON.stringify(keys)}`);
+        // Fallback: open the bet page directly (a full reload keeps localStorage/sessionStorage)
+        console.warn(`[BET] fallback: goto ${TWOD_BET_URL}`);
+        await page.goto(TWOD_BET_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      }
+      await page.waitForLoadState("networkidle", { timeout: 15_000 }).catch(() => {});
+    }
 
     // 4. Wait for .card.numberCard elements and percentage widths to render
     await page.waitForSelector(".card.numberCard", { state: "attached", timeout: 25_000 });
