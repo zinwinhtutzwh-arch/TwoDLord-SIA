@@ -62,6 +62,12 @@ jobs:
             echo "force=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Install Playwright and Chromium (10:20 slot)
+        if: steps.meta.outputs.slot == '10:20'
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+
       - name: Run Telegram Notifier
         env:
           SLOT: ${{ steps.meta.outputs.slot }}
