@@ -443,17 +443,38 @@ function parseCardPercentages(rawPayload) {
   return map;
 }
 
-async function clickIfVisible(locator, timeoutMs = 5000) {
-  try {
-    if ((await locator.count()) > 0) {
-      const first = locator.first();
-      await first.waitFor({ state: "visible", timeout: timeoutMs });
-      await first.click({ timeout: timeoutMs });
+async function select1201Slot(page, stageLabel) {
+  const candidates = page
+    .locator("span.bet-button, button, [role='tab'], [role='option'], a, div, span")
+    .filter({ hasText: /12:01/i });
+
+  const count = await candidates.count();
+  for (let i = 0; i < count; i++) {
+    const item = candidates.nth(i);
+    try {
+      if (!(await item.isVisible())) continue;
+      const cls = (await item.getAttribute("class")) || "";
+      const txt = ((await item.innerText()) || "").replace(/\s+/g, " ").trim();
+      if (txt.length > 25) continue;
+
+      if (!/\bactive\b/i.test(cls)) {
+        await item.click({ timeout: 6000 });
+        await page.waitForTimeout(1500);
+      }
+
+      const activeSlotText = await page.evaluate(() => {
+        const activeEl =
+          document.querySelector(".bet-button.active, .active .bet-button, [class*='active']");
+        return (activeEl?.textContent || "").replace(/\s+/g, " ").trim();
+      });
+      console.log(`[SLOT:${stageLabel}] clicked="${txt}", active="${activeSlotText}"`);
       return true;
+    } catch {
+      // Try next matching element
     }
-  } catch {
-    // Continue gracefully if optional step is not present
   }
+
+  console.warn(`[SLOT:${stageLabel}] Could not find visible 12:01 slot element`);
   return false;
 }
 
@@ -473,37 +494,26 @@ async function fetchCardPercentagesViaPlaywright() {
 
     // 1. Open twod-page and click "Bet" button
     await page.goto(TWOD_ENTRY_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
-    const betButton = page.locator("button.btn-primary, button").filter({ hasText: /^\s*Bet\s*$/i });
-    const clickedBet = await clickIfVisible(betButton, 6000);
-    if (clickedBet) {
-      await page.waitForTimeout(1200);
+    await page.waitForTimeout(1200);
+
+    const betButton = page.locator("button.btn-primary, button").filter({ hasText: /bet/i }).first();
+    if ((await betButton.count()) > 0 && (await betButton.isVisible())) {
+      await betButton.click({ timeout: 8000 });
+      await page.waitForTimeout(1500);
     }
 
-    // 2. Click "12:01 PM" slot if visible
-    const slotLocator = page
-      .locator("span.bet-button, button, [role='tab'], [role='option'], a, div, span")
-      .filter({ hasText: /^\s*12:01(\s*PM)?\s*$/i });
-    const clickedSlot = await clickIfVisible(slotLocator, 6000);
-    if (clickedSlot) {
-      await page.waitForTimeout(1200);
-    }
+    // 2. Select "12:01 PM" on current page
+    await select1201Slot(page, "entry");
 
-    // 3. Navigate to twod-bet if not already there
+    // 3. Navigate to twod-bet if not already there, then select "12:01 PM" there too
     if (!page.url().includes("/d-page/twod-bet")) {
       await page.goto(TWOD_BET_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
       await page.waitForTimeout(1200);
     }
 
-    // Re-ensure "12:01 PM" is selected on twod-bet
-    const betPageSlotLocator = page
-      .locator("span.bet-button, button, [role='tab'], [role='option'], a, div, span")
-      .filter({ hasText: /^\s*12:01(\s*PM)?\s*$/i });
-    const clickedBetPageSlot = await clickIfVisible(betPageSlotLocator, 6000);
-    if (clickedBetPageSlot) {
-      await page.waitForTimeout(1500);
-    }
+    await select1201Slot(page, "bet-page");
 
-    // 4. Wait for .card.numberCard elements to render without over-strict bar requirements
+    // 4. Wait for .card.numberCard elements to render
     await page.waitForSelector(".card.numberCard", { state: "attached", timeout: 25_000 });
     await page.waitForTimeout(1500);
 
@@ -515,6 +525,9 @@ async function fetchCardPercentagesViaPlaywright() {
       }
 
       const cards = document.querySelectorAll(".card.numberCard");
+      let maxPct = 0;
+      let above97List = [];
+
       for (const card of cards) {
         const numEl = card.querySelector("p.number");
         const rawNum = (numEl?.textContent || "").trim();
@@ -535,13 +548,23 @@ async function fetchCardPercentagesViaPlaywright() {
 
         if (Number.isFinite(pct)) {
           out[rawNum] = pct;
+          if (pct > maxPct) maxPct = pct;
+          if (pct > 97) above97List.push(`${rawNum}:${pct.toFixed(2)}%`);
         }
       }
 
-      return { url: window.location.href, cardCount: cards.length, map: out };
+      return {
+        url: window.location.href,
+        cardCount: cards.length,
+        maxPct: Number(maxPct.toFixed(4)),
+        above97Sample: above97List.slice(0, 8),
+        map: out
+      };
     });
 
-    console.log(`[SCRAPE] url=${domMapObj.url}, cards=${domMapObj.cardCount}`);
+    console.log(
+      `[SCRAPE] url=${domMapObj.url}, cards=${domMapObj.cardCount}, maxPct=${domMapObj.maxPct}%, >97=[${domMapObj.above97Sample.join(", ")}]`
+    );
     return normalize00to99Map(domMapObj.map);
   } finally {
     await browser.close();
