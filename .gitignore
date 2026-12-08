@@ -2,3 +2,18 @@
 node_modules/
 service-account.json
 .DS_Store
+test-results/
+playwright-report/
+playwright/.cache/
+```[cite: 2]
+
+---
+
+### ၃။ ရှေ့ဆက်ရန်
+အခု workflow က `twod-page` → `Bet` → `12:01 PM` → `twod-bet` လမ်းကြောင်းကို Playwright နဲ့ သွားနိုင်အောင် runner ကို ပြင်ပေးထားပြီးပါပြီ[cite: 3]။ `telegram-notifier.mjs` ထဲမှာလည်း အဲဒီ `Bet` button နဲ့ `12:01 PM` slot ကို နှိပ်ပြီး `00–99` percentage ဖတ်မယ့် `telegram-notifier.mjs` full code ကို ထည့်ပေးရမလား။
+
+<ElicitationsGroup message="နောက်ထပ် ဆက်လက်လုပ်ဆောင်လိုသည့် အပိုင်းကို ရွေးချယ်ပါ-">
+  <Elicitation label="twod-page -"> Bet -> 12:01 PM -> twod-bet flow ပါတဲ့ telegram-notifier.mjs full code ပေးပါ" query="Provide the full telegram-notifier.mjs code with Playwright navigating from twod-page, clicking Bet, selecting 12:01 PM, and reading 00-99 percentages for the">97% triplet check."/>
+  <Elicitation label="10:20 slot မှာ minutes သက်သာအောင် MAX_POLL_ATTEMPTS ကို 1 ပြန်ညှိမယ်" query="Update MAX_POLL_ATTEMPTS to 1 in the workflow so Playwright + Chromium does not spend extra minutes waiting inside a single run."/>
+  <Elicitation label="twod-bet ရဲ့ 12:01 PM နဲ့ 00-99 % selector ကို အတည်ပြုညှိမယ်" query="Let's refine the Bet button, 12:01 PM selector, and 00-99 percentage extraction for twod-bet."/>
+</ElicitationsGroup>
