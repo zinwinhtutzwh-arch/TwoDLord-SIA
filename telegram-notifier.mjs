@@ -444,23 +444,38 @@ function parseCardPercentages(rawPayload) {
 }
 
 async function select1201Slot(page, stageLabel) {
-  const slotBtn = page.locator("span.bet-button", { hasText: /12:01\s*PM/i }).first();
-  try {
-    await slotBtn.waitFor({ state: "attached", timeout: 8000 });
-    await slotBtn.scrollIntoViewIfNeeded();
-    const cls = (await slotBtn.getAttribute("class")) || "";
-    if (!/\bactive\b/i.test(cls)) {
-      await slotBtn.click({ force: true, timeout: 6000 });
-      await page.waitForTimeout(2000);
+  const clickedInfo = await page.evaluate(() => {
+    const all = [...document.querySelectorAll("span, button, a, div, li")];
+    const match = all.find((el) => {
+      const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
+      return txt === "12:01 PM" || txt === "12:01";
+    });
+    if (!match) {
+      return { found: false, reason: "no exact 12:01 PM text node" };
     }
-    const updatedCls = (await slotBtn.getAttribute("class")) || "";
-    const txt = ((await slotBtn.textContent()) || "").replace(/\s+/g, " ").trim();
-    console.log(`[SLOT:${stageLabel}] label="${txt}", active=${/\bactive\b/i.test(updatedCls)}`);
+    match.scrollIntoView({ block: "center" });
+    match.click();
+    return {
+      found: true,
+      tag: match.tagName.toLowerCase(),
+      className: match.className || "",
+      outerHTML: (match.outerHTML || "").slice(0, 200)
+    };
+  });
+
+  if (clickedInfo.found) {
+    await page.waitForTimeout(2000);
+    console.log(`[SLOT:${stageLabel}] clicked=${clickedInfo.tag}.${clickedInfo.className}`);
     return true;
-  } catch (err) {
-    console.warn(`[SLOT:${stageLabel}] 12:01 PM span.bet-button not found/clickable (${err.message})`);
-    return false;
   }
+
+  const snippet = await page.evaluate(() => {
+    const bodyText = document.body?.innerText || "";
+    const idx = bodyText.indexOf("12:01");
+    return idx === -1 ? "12:01 not in bodyText" : bodyText.slice(Math.max(0, idx - 40), idx + 60);
+  });
+  console.warn(`[SLOT:${stageLabel}] 12:01 not clicked (${clickedInfo.reason}), near="${snippet}"`);
+  return false;
 }
 
 async function fetchCardPercentagesViaPlaywright() {
@@ -481,15 +496,16 @@ async function fetchCardPercentagesViaPlaywright() {
     await page.goto(TWOD_ENTRY_URL, { waitUntil: "domcontentloaded", timeout: 30_000 });
     await page.waitForTimeout(1200);
 
-    const betButton = page.locator("button.btn-primary, button").filter({ hasText: /^\s*Bet\s*$/i }).first();
-    if ((await betButton.count()) > 0) {
-      try {
-        await betButton.scrollIntoViewIfNeeded();
-        await betButton.click({ force: true, timeout: 8000 });
-        await page.waitForTimeout(1500);
-      } catch {
-        // Proceed even if Bet button is not shown directly on this view
-      }
+    const clickedBet = await page.evaluate(() => {
+      const btns = [...document.querySelectorAll("button")];
+      const betBtn = btns.find((b) => (b.textContent || "").trim().toLowerCase() === "bet");
+      if (!betBtn) return false;
+      betBtn.scrollIntoView({ block: "center" });
+      betBtn.click();
+      return true;
+    });
+    if (clickedBet) {
+      await page.waitForTimeout(1500);
     }
 
     // 2. Select "12:01 PM" slot if present
@@ -505,21 +521,7 @@ async function fetchCardPercentagesViaPlaywright() {
 
     // 4. Wait for .card.numberCard elements and percentage widths to render
     await page.waitForSelector(".card.numberCard", { state: "attached", timeout: 25_000 });
-    try {
-      await page.waitForFunction(
-        () => {
-          const bars = [...document.querySelectorAll(".card.numberCard .progress-bar")];
-          return bars.some((b) => {
-            const m = (b.getAttribute("style") || "").match(/width\s*:\s*([\d.]+)\s*%/i);
-            return m && parseFloat(m[1]) > 0;
-          });
-        },
-        { timeout: 10_000 }
-      );
-    } catch {
-      // Proceed to evaluate whatever width values are currently present
-    }
-    await page.waitForTimeout(1000);
+    await page.waitForTimeout(1500);
 
     // 5. Extract 00-99 directly from .card.numberCard -> p.number + .progress-bar
     const domMapObj = await page.evaluate(() => {
@@ -531,6 +533,7 @@ async function fetchCardPercentagesViaPlaywright() {
       const cards = document.querySelectorAll(".card.numberCard");
       let maxPct = 0;
       let above97List = [];
+      let sampleBarHtml = "";
 
       for (const card of cards) {
         const numEl = card.querySelector("p.number");
@@ -538,6 +541,10 @@ async function fetchCardPercentagesViaPlaywright() {
         if (!/^(0\d|[1-9]\d)$/.test(rawNum)) continue;
 
         const barEl = card.querySelector(".progress-bar");
+        if (!sampleBarHtml && barEl) {
+          sampleBarHtml = (barEl.outerHTML || "").slice(0, 180);
+        }
+
         let pct = 0;
         if (barEl) {
           const styleAttr = barEl.getAttribute("style") || "";
@@ -562,12 +569,13 @@ async function fetchCardPercentagesViaPlaywright() {
         cardCount: cards.length,
         maxPct: Number(maxPct.toFixed(4)),
         above97Sample: above97List.slice(0, 8),
+        sampleBarHtml,
         map: out
       };
     });
 
     console.log(
-      `[SCRAPE] url=${domMapObj.url}, cards=${domMapObj.cardCount}, maxPct=${domMapObj.maxPct}%, >97=[${domMapObj.above97Sample.join(", ")}]`
+      `[SCRAPE] url=${domMapObj.url}, cards=${domMapObj.cardCount}, maxPct=${domMapObj.maxPct}%, >97=[${domMapObj.above97Sample.join(", ")}], bar=${domMapObj.sampleBarHtml}`
     );
     return normalize00to99Map(domMapObj.map);
   } finally {
