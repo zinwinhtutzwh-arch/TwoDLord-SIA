@@ -52,21 +52,21 @@ function getYangonDateString(dateObj = new Date()) {
     year: "numeric",
     month: "2-digit",
     day: "2-digit"
-  }).format(dateObj); // YYYY-MM-DD
+  }).format(dateObj);
 }
 
 function getYangonYear(dateObj = new Date()) {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Yangon",
     year: "numeric"
-  }).format(dateObj); // YYYY
+  }).format(dateObj);
 }
 
 function getYangonWeekday(dateObj = new Date()) {
   return new Intl.DateTimeFormat("en-US", {
     timeZone: "Asia/Yangon",
     weekday: "short"
-  }).format(dateObj); // "Sun", "Mon", ..., "Sat"
+  }).format(dateObj);
 }
 
 function isYangonWeekend(dateObj = new Date()) {
@@ -78,34 +78,30 @@ function normalizeDateKey(rawDate, defaultYear = null) {
   if (!isValidValue(rawDate)) return null;
   const s = String(rawDate).trim();
 
-  // YYYY-MM-DD or YYYY/MM/DD
   const isoMatch = s.match(/\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b/);
   if (isoMatch) {
-    return ${isoMatch[1]}-${isoMatch[2].padStart(2, "0")}-${isoMatch[3].padStart(2, "0")};
+    return `${isoMatch[1]}-${isoMatch[2].padStart(2, "0")}-${isoMatch[3].padStart(2, "0")}`;
   }
 
-  // DD-MM-YYYY or DD/MM/YYYY
   const dmyMatch = s.match(/\b(\d{1,2})[-/](\d{1,2})[-/](\d{4})\b/);
   if (dmyMatch) {
-    return ${dmyMatch[3]}-${dmyMatch[2].padStart(2, "0")}-${dmyMatch[1].padStart(2, "0")};
+    return `${dmyMatch[3]}-${dmyMatch[2].padStart(2, "0")}-${dmyMatch[1].padStart(2, "0")}`;
   }
 
-  // Month DD, YYYY (e.g., Dec 7, 2026 or December 10, 2026)
   const mdyTextMatch = s.match(/\b([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})\b/);
   if (mdyTextMatch) {
     const mm = MONTH_MAP[mdyTextMatch[1].toLowerCase()];
     if (mm) {
-      return ${mdyTextMatch[3]}-${mm}-${mdyTextMatch[2].padStart(2, "0")};
+      return `${mdyTextMatch[3]}-${mm}-${mdyTextMatch[2].padStart(2, "0")}`;
     }
   }
 
-  // Month + Day without year (e.g., "Dec 7" using defaultYear)
   if (defaultYear) {
     const mdOnlyMatch = s.match(/\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})\b/i);
     if (mdOnlyMatch) {
       const mm = MONTH_MAP[mdOnlyMatch[1].toLowerCase()];
       if (mm) {
-        return ${defaultYear}-${mm}-${mdOnlyMatch[2].padStart(2, "0")};
+        return `${defaultYear}-${mm}-${mdOnlyMatch[2].padStart(2, "0")}`;
       }
     }
   }
@@ -113,7 +109,7 @@ function normalizeDateKey(rawDate, defaultYear = null) {
   return null;
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 10_000) {
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15_000) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -129,7 +125,7 @@ async function fetchLucky2dHolidays() {
     const res = await fetchWithTimeout(HOLIDAY_API_URL, {
       headers: { Accept: "application/json" }
     });
-    if (!res.ok) throw new Error(HTTP ${res.status});
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
     const data = await res.json();
     const list = Array.isArray(data)
@@ -151,7 +147,7 @@ async function fetchLucky2dHolidays() {
     }
     return dates;
   } catch (err) {
-    console.warn([WARN] Lucky2D holiday API failed (${err.message}).);
+    console.warn(`[WARN] Lucky2D holiday API failed (${err.message}).`);
     return [];
   }
 }
@@ -159,11 +155,9 @@ async function fetchLucky2dHolidays() {
 function parseMarketHoursHtml(html, fallbackYear) {
   const dates = new Set();
 
-  // Extract year if page explicitly mentions e.g. "2026"
   const yearMatch = html.match(/\b(202[4-9]|203\d)\b/);
   const activeYear = yearMatch ? yearMatch[1] : fallbackYear;
 
-  // Match each <li> block containing month & day spans like <span ...>Dec</span><span ...>7</span>
   const liMatches = html.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi);
   for (const li of liMatches) {
     const liHtml = li[1];
@@ -173,12 +167,11 @@ function parseMarketHoursHtml(html, fallbackYear) {
     if (spanTexts.length >= 2) {
       const monthStr = spanTexts[0];
       const dayStr = spanTexts[1];
-      const key = normalizeDateKey(${monthStr} ${dayStr}, activeYear);
+      const key = normalizeDateKey(`${monthStr} ${dayStr}`, activeYear);
       if (key) dates.add(key);
     }
   }
 
-  // Fallback scan on plain text if <li> structure differs
   const plainText = html
     .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
     .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
@@ -211,19 +204,19 @@ async function fetchMarketHoursSetHolidays(nowObj = new Date()) {
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
       }
     });
-    if (!res.ok) throw new Error(HTTP ${res.status});
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
     const html = await res.text();
     return parseMarketHoursHtml(html, fallbackYear);
   } catch (err) {
-    console.warn([WARN] MarketHours SET fetch failed (${err.message}).);
+    console.warn(`[WARN] MarketHours SET fetch failed (${err.message}).`);
     return [];
   }
 }
 
 async function checkHolidayOrWeekend(dateStr, nowObj = new Date()) {
   if (isYangonWeekend(nowObj)) {
-    return { isHoliday: true, reason: Weekend (${getYangonWeekday(nowObj)}) };
+    return { isHoliday: true, reason: `Weekend (${getYangonWeekday(nowObj)})` };
   }
 
   const [lucky2dDates, marketHoursDates] = await Promise.all([
@@ -232,11 +225,11 @@ async function checkHolidayOrWeekend(dateStr, nowObj = new Date()) {
   ]);
 
   if (lucky2dDates.includes(dateStr)) {
-    return { isHoliday: true, reason: Lucky2D Holiday (${dateStr}) };
+    return { isHoliday: true, reason: `Lucky2D Holiday (${dateStr})` };
   }
 
   if (marketHoursDates.includes(dateStr)) {
-    return { isHoliday: true, reason: MarketHours SET Holiday (${dateStr}) };
+    return { isHoliday: true, reason: `MarketHours SET Holiday (${dateStr})` };
   }
 
   return { isHoliday: false, reason: null };
@@ -247,7 +240,7 @@ function resolveSlot() {
   const raw = idx !== -1 ? process.argv[idx + 1] : process.env.SLOT;
   const slot = (raw || "").trim();
   if (!VALID_SLOTS.includes(slot)) {
-    throw new Error(Invalid or missing slot "${slot}". Expected one of: ${VALID_SLOTS.join(", ")});
+    throw new Error(`Invalid or missing slot "${slot}". Expected one of: ${VALID_SLOTS.join(", ")}`);
   }
   return slot;
 }
@@ -260,7 +253,7 @@ function readSentSlots(filePath) {
     const parsed = JSON.parse(content);
     return parsed && typeof parsed === "object" ? parsed : {};
   } catch {
-    console.warn([WARN] Invalid JSON in ${filePath}, falling back to empty state.);
+    console.warn(`[WARN] Invalid JSON in ${filePath}, falling back to empty state.`);
     return {};
   }
 }
@@ -277,7 +270,7 @@ function cleanupStaleSentSlots(filePath, todayStr) {
   let removedUsdCount = 0;
 
   for (const [key, val] of Object.entries(current)) {
-    if (!key.startsWith(${todayStr}_)) {
+    if (!key.startsWith(`${todayStr}_`)) {
       removedStaleCount++;
       continue;
     }
@@ -293,10 +286,10 @@ function cleanupStaleSentSlots(filePath, todayStr) {
   if (removedStaleCount > 0 || removedUsdCount > 0 || !fs.existsSync(filePath)) {
     saveSentSlots(filePath, kept);
     console.log(
-      [CLEANUP] Removed ${removedStaleCount} stale slot(s) and ${removedUsdCount} USD key(s) for ${todayStr}.
+      `[CLEANUP] Removed ${removedStaleCount} stale slot(s) and ${removedUsdCount} USD key(s) for ${todayStr}.`
     );
   } else {
-    console.log([CLEANUP] No stale sent slots or USD keys to remove for ${todayStr}.);
+    console.log(`[CLEANUP] No stale sent slots or USD keys to remove for ${todayStr}.`);
   }
 
   return kept;
@@ -309,14 +302,14 @@ function writeSentSlot(filePath, key, baseData = null) {
 }
 
 async function fetchJson(url) {
-  const res = await fetch(url, { headers: { Accept: "application/json" } });
-  if (!res.ok) throw new Error(HTTP ${res.status} from ${url});
+  const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } });
+  if (!res.ok) throw new Error(`HTTP ${res.status} from ${url}`);
   return res.json();
 }
 
 async function fetchText(url) {
-  const res = await fetch(url, { redirect: "follow" });
-  if (!res.ok) throw new Error(HTTP ${res.status} from ${url});
+  const res = await fetchWithTimeout(url, { redirect: "follow" });
+  if (!res.ok) throw new Error(`HTTP ${res.status} from ${url}`);
   return res.text();
 }
 
@@ -333,14 +326,14 @@ function formatUsdLineFromPayload(payload) {
   const parts = [];
 
   if (isValidValue(buy)) {
-    parts.push(Buy <code>${escapeHtmlText(String(buy).trim())}</code> MMK);
+    parts.push(`Buy <code>${escapeHtmlText(String(buy).trim())}</code> MMK`);
   }
   if (isValidValue(sell)) {
-    parts.push(Sell <code>${escapeHtmlText(String(sell).trim())}</code> MMK);
+    parts.push(`Sell <code>${escapeHtmlText(String(sell).trim())}</code> MMK`);
   }
 
   if (parts.length === 0) return null;
-  return 💵 USD: ${parts.join(" / ")};
+  return `💵 USD: ${parts.join(" / ")}`;
 }
 
 async function getUsdLineSafe(cachedPayload = null) {
@@ -348,7 +341,7 @@ async function getUsdLineSafe(cachedPayload = null) {
     const payload = cachedPayload || (await fetchJson(WORKER_2_URL));
     return formatUsdLineFromPayload(payload);
   } catch (err) {
-    console.warn([WARN] Failed to fetch USD rate from Worker 2: ${err.message});
+    console.warn(`[WARN] Failed to fetch USD rate from Worker 2: ${err.message}`);
     return null;
   }
 }
@@ -408,11 +401,12 @@ function formatHtmlCardForTelegram(rawPayload) {
     .replace(/<\/span>/gi, " ")
     .replace(/<[^>]+>/g, "")
     .replace(/\u00a0/gi, " ")
-    .replace(/&/gi, "&")
+    .replace(/ /gi, " ")
     .replace(/</gi, "<")
     .replace(/>/gi, ">")
     .replace(/"/gi, '"')
-    .replace(/'/gi, "'");
+    .replace(/'/gi, "'")
+    .replace(/&/gi, "&");
 
   const rawLines = html
     .split(/\r?\n/)
@@ -427,21 +421,21 @@ function formatHtmlCardForTelegram(rawPayload) {
     const nextLine = rawLines[i + 1] || "";
 
     if (/^SIA MARKET ANALYSIS$/i.test(line)) {
-      formatted.push(<b>📊 ${escapeHtmlText(line)}</b>);
+      formatted.push(`<b>📊 ${escapeHtmlText(line)}</b>`);
     } else if (/^📅/.test(line)) {
-      formatted.push(${escapeHtmlText(line)}\n);
+      formatted.push(`${escapeHtmlText(line)}\n`);
     } else if (nextLine.startsWith("မှန်နှုန်း:")) {
       const parts = line.split(":");
       if (parts.length >= 2) {
         const label = escapeHtmlText(parts[0].trim());
         const val = escapeHtmlText(parts.slice(1).join(":").trim());
-        formatted.push(• ${label}: <code>${val}</code> (${escapeHtmlText(nextLine)}));
+        formatted.push(`• ${label}: <code>${val}</code> (${escapeHtmlText(nextLine)})`);
       } else {
-        formatted.push(• ${escapeHtmlText(line)} (${escapeHtmlText(nextLine)}));
+        formatted.push(`• ${escapeHtmlText(line)} (${escapeHtmlText(nextLine)})`);
       }
       i++;
     } else if (/^For educational/i.test(line)) {
-      formatted.push(\n<i>${escapeHtmlText(line)}</i>);
+      formatted.push(`\n<i>${escapeHtmlText(line)}</i>`);
     } else {
       formatted.push(escapeHtmlText(line));
     }
@@ -452,16 +446,16 @@ function formatHtmlCardForTelegram(rawPayload) {
 
 function fitTelegramLimit(msg) {
   if (msg.length <= TELEGRAM_MAX_LEN) return msg;
-  return ${msg.slice(0, TELEGRAM_MAX_LEN - 20).trim()}\n\n...(truncated);
+  return `${msg.slice(0, TELEGRAM_MAX_LEN - 20).trim()}\n\n...(truncated)`;
 }
 
 function withOptionalFooter(body, usdLine = null) {
   let out = body;
   if (isValidValue(usdLine)) {
-    out += \n\n${usdLine};
+    out += `\n\n${usdLine}`;
   }
   if (APP_DOWNLOAD_URL) {
-    out += \n\n📲 App Download: ${APP_DOWNLOAD_URL};
+    out += `\n\n📲 App Download: ${APP_DOWNLOAD_URL}`;
   }
   return out;
 }
@@ -471,8 +465,8 @@ async function buildHolidayUsdMessage(dateStr) {
   const usdLine = await getUsdLineSafe();
   if (!usdLine) return null;
 
-  const body = <b>🕕 USD Exchange Rate</b> (${dateStr})\n\n${usdLine};
-  return APP_DOWNLOAD_URL ? ${body}\n\n📲 App Download: ${APP_DOWNLOAD_URL} : body;
+  const body = `<b>🕕 USD Exchange Rate</b> (${dateStr})\n\n${usdLine}`;
+  return APP_DOWNLOAD_URL ? `${body}\n\n📲 App Download: ${APP_DOWNLOAD_URL}` : body;
 }
 
 async function buildMessage(slot, dateStr) {
@@ -486,14 +480,14 @@ async function buildMessage(slot, dateStr) {
     if (!isValidValue(modern) && !isValidValue(internet)) return null;
 
     const label = slot === "09:35" ? "9:30 AM Modern / Internet" : "2:00 PM Modern / Internet";
-    const modernDisp = isValidValue(modern) ? <code>${String(modern).trim()}</code> : "--";
-    const internetDisp = isValidValue(internet) ? <code>${String(internet).trim()}</code> : "--";
+    const modernDisp = isValidValue(modern) ? `<code>${String(modern).trim()}</code>` : "--";
+    const internetDisp = isValidValue(internet) ? `<code>${String(internet).trim()}</code>` : "--";
     const usdLine = await getUsdLineSafe(payload);
 
     return withOptionalFooter(
-      <b>🕒 ${label}</b> (${dateStr})\n +
-      • Modern: ${modernDisp}\n +
-      • Internet: ${internetDisp},
+      `<b>🕒 ${label}</b> (${dateStr})\n` +
+      `• Modern: ${modernDisp}\n` +
+      `• Internet: ${internetDisp}`,
       usdLine
     );
   }
@@ -508,10 +502,10 @@ async function buildMessage(slot, dateStr) {
     if (!isValidValue(twod)) return null;
 
     const title = slot === "12:03" ? "12:01 PM Result" : "4:30 PM Result";
-    let text = <b>🕒 ${title}</b> (${dateStr})\n +
-               • 2D: <code>${String(twod).trim()}</code>;
-    if (isValidValue(setVal)) text += \n• SET: <code>${String(setVal).trim()}</code>;
-    if (isValidValue(val)) text += \n• VAL: <code>${String(val).trim()}</code>;
+    let text = `<b>🕒 ${title}</b> (${dateStr})\n` +
+               `• 2D: <code>${String(twod).trim()}</code>`;
+    if (isValidValue(setVal)) text += `\n• SET: <code>${String(setVal).trim()}</code>`;
+    if (isValidValue(val)) text += `\n• VAL: <code>${String(val).trim()}</code>`;
 
     const usdLine = await getUsdLineSafe();
     return withOptionalFooter(text, usdLine);
@@ -536,7 +530,7 @@ async function buildMessage(slot, dateStr) {
     if (!card) return null;
 
     const usdLine = await getUsdLineSafe();
-    return withOptionalFooter(<b>🕕 5:30 PM Update</b> (${dateStr})\n\n${card}, usdLine);
+    return withOptionalFooter(`<b>🕕 5:30 PM Update</b> (${dateStr})\n\n${card}`, usdLine);
   }
 
   return null;
@@ -549,8 +543,8 @@ async function postToTelegram(text) {
   }
 
   const safeText = fitTelegramLimit(text);
-  const endpoint = https://api.telegram.org/bot${BOT_TOKEN}/sendMessage;
-  const res = await fetch(endpoint, {
+  const endpoint = `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`;
+  const res = await fetchWithTimeout(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -563,7 +557,7 @@ async function postToTelegram(text) {
 
   const data = await res.json();
   if (!res.ok || !data.ok) {
-    throw new Error(Telegram sendMessage failed: ${JSON.stringify(data)});
+    throw new Error(`Telegram sendMessage failed: ${JSON.stringify(data)}`);
   }
 }
 
@@ -572,8 +566,8 @@ async function run() {
   const slot = resolveSlot();
   const nowObj = new Date();
   const dateStr = getYangonDateString(nowObj);
-  const lockKey = ${dateStr}_${slot};
-  const usdHolidayLockKey = ${dateStr}_USD_${HOLIDAY_USD_SLOT};
+  const lockKey = `${dateStr}_${slot}`;
+  const usdHolidayLockKey = `${dateStr}_USD_${HOLIDAY_USD_SLOT}`;
 
   let sentSlots = readSentSlots(STATE_FILE);
   if (slot === CLEANUP_SLOT) {
@@ -592,43 +586,44 @@ async function run() {
   if (isHoliday) {
     if (slot === HOLIDAY_USD_SLOT) {
       if (sentSlots[usdHolidayLockKey] && !FORCE_SEND) {
-        console.log([SKIP] Already sent ${usdHolidayLockKey});
+        console.log(`[SKIP] Already sent ${usdHolidayLockKey}`);
         return;
       }
 
       const usdMessage = await buildHolidayUsdMessage(dateStr);
       if (!usdMessage) {
-        console.log([SKIP] No valid USD rate for ${usdHolidayLockKey});
+        console.log(`[SKIP] No valid USD rate for ${usdHolidayLockKey}`);
         return;
       }
 
       await postToTelegram(usdMessage);
       writeSentSlot(STATE_FILE, usdHolidayLockKey, sentSlots);
-      console.log([DONE] Sent and recorded ${usdHolidayLockKey});
+      console.log(`[DONE] Sent and recorded ${usdHolidayLockKey}`);
       return;
     }
 
-    console.log([SKIP] ${holidayReason} for ${lockKey});
+    console.log(`[SKIP] ${holidayReason} for ${lockKey}`);
     return;
   }
 
   if (sentSlots[lockKey] && !FORCE_SEND) {
-    console.log([SKIP] Already sent ${lockKey});
+    console.log(`[SKIP] Already sent ${lockKey}`);
     return;
   }
 
   const message = await buildMessage(slot, dateStr);
   if (!message) {
-    console.log([SKIP] No valid data for ${lockKey});
+    console.log(`[SKIP] No valid data for ${lockKey}`);
     return;
   }
 
   await postToTelegram(message);
   writeSentSlot(STATE_FILE, lockKey, sentSlots);
-  console.log([DONE] Sent and recorded ${lockKey});
+  console.log(`[DONE] Sent and recorded ${lockKey}`);
 }
 
 run().catch((err) => {
-  console.error([ERROR] ${err.message});
+  const cause = err?.cause ? ` (cause: ${err.cause.code || err.cause.message || err.cause})` : "";
+  console.error(`[ERROR] ${err.message}${cause}`);
   process.exit(1);
 });
