@@ -25,6 +25,24 @@ on:
         options:
           - "false"
           - "true"
+      target_label:
+        description: "10:20 slot only: Lucky2D time slot to read card % from"
+        required: false
+        default: "12:01 PM"
+        type: choice
+        options:
+          - "12:01 PM"
+          - "04:30 PM"
+      threshold:
+        description: "10:20 slot only: confirm threshold % (production = 97)"
+        required: false
+        default: "97"
+        type: string
+      max_attempts:
+        description: "10:20 slot only: max poll attempts, 10 min apart (production = 10)"
+        required: false
+        default: "10"
+        type: string
   schedule:
     # Asia/Yangon is UTC+6:30
     # Every 10 mins from 10:20 AM to 11:40 AM MMT (03:50 - 05:10 UTC), Mon-Fri
@@ -48,19 +66,52 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Resolve slot and force flag
+      - name: Resolve run parameters
         id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IN_SLOT: ${{ inputs.slot }}
+          IN_FORCE: ${{ inputs.force }}
+          IN_LABEL: ${{ inputs.target_label }}
+          IN_THRESHOLD: ${{ inputs.threshold }}
+          IN_ATTEMPTS: ${{ inputs.max_attempts }}
+          RD_SLOT: ${{ github.event.client_payload.slot }}
+          RD_FORCE: ${{ github.event.client_payload.force }}
+          RD_LABEL: ${{ github.event.client_payload.target_label }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "slot=${{ inputs.slot }}" >> "$GITHUB_OUTPUT"
-            echo "force=${{ inputs.force }}" >> "$GITHUB_OUTPUT"
-          elif [ "${{ github.event_name }}" = "repository_dispatch" ]; then
-            echo "slot=${{ github.event.client_payload.slot || '10:20' }}" >> "$GITHUB_OUTPUT"
-            echo "force=${{ github.event.client_payload.force || 'false' }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "slot=10:20" >> "$GITHUB_OUTPUT"
-            echo "force=false" >> "$GITHUB_OUTPUT"
+          # Production defaults (schedule and anything not overridden)
+          slot="10:20"
+          force="false"
+          label="12:01 PM"
+          threshold="97"
+          attempts="10"
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            slot="$IN_SLOT"
+            force="$IN_FORCE"
+            label="$IN_LABEL"
+            threshold="$IN_THRESHOLD"
+            attempts="$IN_ATTEMPTS"
+          elif [ "$EVENT_NAME" = "repository_dispatch" ]; then
+            slot="${RD_SLOT:-10:20}"
+            force="${RD_FORCE:-false}"
+            label="${RD_LABEL:-12:01 PM}"
           fi
+
+          # Validate free-text values before they reach the script
+          label_re='^[0-9]{1,2}:[0-9]{2} (AM|PM)$'
+          if ! [[ "$label" =~ $label_re ]]; then echo "::warning::Invalid label '$label', using 12:01 PM"; label="12:01 PM"; fi
+          if ! [[ "$threshold" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then echo "::warning::Invalid threshold '$threshold', using 97"; threshold="97"; fi
+          if ! [[ "$attempts" =~ ^[0-9]+$ ]]; then echo "::warning::Invalid attempts '$attempts', using 10"; attempts="10"; fi
+
+          {
+            echo "slot=$slot"
+            echo "force=$force"
+            echo "label=$label"
+            echo "threshold=$threshold"
+            echo "attempts=$attempts"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved: slot=$slot force=$force label=$label threshold=$threshold attempts=$attempts"
 
       - name: Install Playwright and Chromium (10:20 slot)
         if: steps.meta.outputs.slot == '10:20'
@@ -72,8 +123,10 @@ jobs:
         env:
           SLOT: ${{ steps.meta.outputs.slot }}
           FORCE_SEND: ${{ steps.meta.outputs.force }}
+          TARGET_SLOT_LABEL: ${{ steps.meta.outputs.label }}
+          CONFIRM_THRESHOLD_PCT: ${{ steps.meta.outputs.threshold }}
+          MAX_POLL_ATTEMPTS: ${{ steps.meta.outputs.attempts }}
           POLL_INTERVAL_MS: "600000"
-          MAX_POLL_ATTEMPTS: "10"
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           WORKER_1_URL: ${{ vars.WORKER_1_URL || secrets.WORKER_1_URL }}
