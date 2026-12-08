@@ -11,11 +11,16 @@ const MARKET_HOURS_SET_URL = process.env.MARKET_HOURS_SET_URL || "https://market
 const CARD_PERCENT_URL = (process.env.CARD_PERCENT_URL || "").trim();
 const TWOD_ENTRY_URL = (process.env.TWOD_ENTRY_URL || "https://lucky2d.com/d-page/twod-page").trim();
 const TWOD_BET_URL = (process.env.TWOD_BET_URL || "https://lucky2d.com/d-page/twod-bet").trim();
-const TARGET_SLOT_LABEL = (process.env.TARGET_SLOT_LABEL || "12:01 PM").trim();
+let TARGET_SLOT_LABEL = (process.env.TARGET_SLOT_LABEL || "12:01 PM").trim(); // may be forced per slot (see CONFIRM_SLOT_CONFIG)
 const CONFIRM_THRESHOLD_PCT = Number(process.env.CONFIRM_THRESHOLD_PCT || "97");
 
-// Start at 10:20 Yangon time, poll every 10 minutes up to 10 attempts by default
-const WINDOW_START_MINUTES = 10 * 60 + 20; // 10:20 = 620 mins
+// Slots that read Lucky2D card %. Card % is only read inside each slot's Yangon-time window (minutes of day).
+//   10:20 -> label from TARGET_SLOT_LABEL (default 12:01 PM), window 10:30 - 11:40
+//   15:00 -> always the 04:30 PM label, window 15:00 - 15:45 (3 checks, 15 min apart, set by the workflow)
+const CONFIRM_SLOT_CONFIG = {
+  "10:20": { forcedLabel: null, startMin: 10 * 60 + 30, endMin: 11 * 60 + 40, title: "10:20+" },
+  "15:00": { forcedLabel: "04:30 PM", startMin: 15 * 60, endMin: 15 * 60 + 45, title: "3:00 PM+" }
+};
 const POLL_INTERVAL_MS = Number(process.env.POLL_INTERVAL_MS || String(10 * 60 * 1000));
 const MAX_POLL_ATTEMPTS = Number(process.env.MAX_POLL_ATTEMPTS || "10");
 
@@ -25,9 +30,8 @@ const APP_DOWNLOAD_URL = (process.env.APP_DOWNLOAD_URL || "").trim();
 const STATE_FILE = path.resolve(process.env.STATE_FILE || "state/sent_slots.json");
 const FORCE_SEND = process.argv.includes("--force") || String(process.env.FORCE_SEND || "").toLowerCase() === "true";
 
-const VALID_SLOTS = ["09:35", "10:20", "12:03", "14:05", "16:32", "18:00"];
+const VALID_SLOTS = ["09:35", "10:20", "12:03", "14:05", "15:00", "16:32", "18:00"];
 const CLEANUP_SLOT = "09:35";
-const CONFIRM_97_SLOT = "10:20";
 const HOLIDAY_USD_SLOT = "18:00";
 const TELEGRAM_MAX_LEN = 4000;
 
@@ -469,7 +473,17 @@ async function clickBet(page, label) {
     // "attached" (not "visible") so we can see whether the button exists but is hidden
     await loc.first().waitFor({ state: "attached", timeout: 20_000 });
     console.log(`[BET:${label}] found ${await loc.count()} button(s), visible=${await loc.first().isVisible()}`);
-    const target = loc.last();
+    // Pick the last VISIBLE match (the modal's button comes later in the DOM), else the last one
+    const total = await loc.count();
+    let target = loc.last();
+    let visibleCount = 0;
+    for (let i = total - 1; i >= 0; i--) {
+      if (await loc.nth(i).isVisible()) {
+        if (visibleCount === 0) target = loc.nth(i);
+        visibleCount++;
+      }
+    }
+    console.log(`[BET:${label}] total=${total}, visible=${visibleCount}`);
     try {
       await target.click({ timeout: 5_000 });
     } catch (clickErr) {
@@ -477,6 +491,9 @@ async function clickBet(page, label) {
       await target.evaluate((el) => el.click());
     }
     console.log(`[BET:${label}] clicked, url=${page.url()}`);
+    if (label === "first") {
+      await page.waitForTimeout(1500); // let the slot modal render
+    }
     if (label === "second") {
       await page.waitForTimeout(800);
       const snap = await page.evaluate(() => ({
@@ -497,6 +514,32 @@ async function clickBet(page, label) {
 }
 
 async function select1201Slot(page, stageLabel, slotLabel = TARGET_SLOT_LABEL) {
+  // Preferred: real Playwright click on the slot picker span (same as the flow verified locally and on a GitHub runner)
+  try {
+    const slotLoc = page.locator("span.bet-button").filter({ hasText: slotLabel });
+    const total = await slotLoc.count();
+    let lastVisible = null;
+    let visibleCount = 0;
+    for (let i = 0; i < total; i++) {
+      const el = slotLoc.nth(i);
+      if (await el.isVisible()) {
+        lastVisible = el;
+        visibleCount++;
+      }
+    }
+    if (lastVisible) {
+      await lastVisible.scrollIntoViewIfNeeded();
+      await lastVisible.click({ timeout: 5_000 });
+      await page.waitForTimeout(800);
+      const cls = await lastVisible.getAttribute("class").catch(() => null);
+      console.log(`[SLOT:${stageLabel}] real click on span.bet-button, matches=${total}, visible=${visibleCount}, class=${cls}`);
+      return true;
+    }
+    console.warn(`[SLOT:${stageLabel}] no visible span.bet-button for ${slotLabel} (matches=${total}), using DOM fallback`);
+  } catch (err) {
+    console.warn(`[SLOT:${stageLabel}] real click failed (${String(err.message).split("\n")[0]}), using DOM fallback`);
+  }
+
   const clickedInfo = await page.evaluate((wanted) => {
     const norm = (v) => String(v || "").replace(/\s+/g, "").replace(/^0/, "").toLowerCase();
     const wantedNorm = norm(wanted);
@@ -930,10 +973,24 @@ async function buildHolidayUsdMessage(dateStr) {
   return APP_DOWNLOAD_URL ? `${body}\n\n📲 App Download: ${APP_DOWNLOAD_URL}` : body;
 }
 
-async function build1020ConfirmedMessage(dateStr) {
+function formatMinutes(mins) {
+  const h = String(Math.floor(mins / 60)).padStart(2, "0");
+  const m = String(mins % 60).padStart(2, "0");
+  return `${h}:${m}`;
+}
+
+async function build1020ConfirmedMessage(slot, dateStr, lockKey) {
+  const win = CONFIRM_SLOT_CONFIG[slot];
+  const startTxt = formatMinutes(win.startMin);
+  const endTxt = formatMinutes(win.endMin);
+
   const currentMinutes = getYangonMinutesOfDay(new Date());
-  if (!FORCE_SEND && currentMinutes < WINDOW_START_MINUTES) {
-    console.log(`[WAIT] Current Yangon time is before 10:20 (${currentMinutes}m < ${WINDOW_START_MINUTES}m). Skipping.`);
+  if (!FORCE_SEND && currentMinutes < win.startMin) {
+    console.log(`[WAIT] Current Yangon time is before ${startTxt} (${currentMinutes}m < ${win.startMin}m). Skipping.`);
+    return null;
+  }
+  if (!FORCE_SEND && currentMinutes > win.endMin) {
+    console.log(`[WAIT] Current Yangon time is after ${endTxt} (${currentMinutes}m > ${win.endMin}m). Skipping.`);
     return null;
   }
 
@@ -943,8 +1000,19 @@ async function build1020ConfirmedMessage(dateStr) {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const nowCheck = new Date();
     const minsNow = getYangonMinutesOfDay(nowCheck);
+
+    // Re-check the window and the lock on every attempt (a long poll must not run past the window or double-send)
+    if (!FORCE_SEND && minsNow > win.endMin) {
+      console.log(`[WAIT] Yangon time ${minsNow}m is past ${endTxt} (${win.endMin}m). Stopping.`);
+      return null;
+    }
+    if (!FORCE_SEND && lockKey && readSentSlots(STATE_FILE)[lockKey]) {
+      console.log(`[SKIP] ${lockKey} already sent (lock found before attempt #${attempt}).`);
+      return null;
+    }
+
     console.log(
-      `[CHECK #${attempt}/${maxAttempts}] Yangon mins=${minsNow} (start=${WINDOW_START_MINUTES}), slot=${TARGET_SLOT_LABEL}, threshold >${CONFIRM_THRESHOLD_PCT}%`
+      `[CHECK #${attempt}/${maxAttempts}] Yangon mins=${minsNow} (window=${startTxt}-${endTxt}), slot=${TARGET_SLOT_LABEL}, threshold >${CONFIRM_THRESHOLD_PCT}%`
     );
 
     try {
@@ -953,7 +1021,7 @@ async function build1020ConfirmedMessage(dateStr) {
         const { bestTriplet, aboveThresholdCount } = evalResult;
         const usdLine = await getUsdLineSafe();
         return withOptionalFooter(
-          `<b>🕒 10:20+ Confirmed (${escapeHtmlText(TARGET_SLOT_LABEL)}, >${CONFIRM_THRESHOLD_PCT}%)</b> (${dateStr})\n` +
+          `<b>🕒 ${win.title} Confirmed (${escapeHtmlText(TARGET_SLOT_LABEL)}, >${CONFIRM_THRESHOLD_PCT}%)</b> (${dateStr})\n` +
           `• Top Triplet: <code>${escapeHtmlText(bestTriplet.label)}</code>\n` +
           `• Combined %: <code>${bestTriplet.combinedPct.toFixed(2)}%</code>\n` +
           `• Cards > ${CONFIRM_THRESHOLD_PCT}%: <code>${aboveThresholdCount}</code>`,
@@ -974,9 +1042,9 @@ async function build1020ConfirmedMessage(dateStr) {
   return null;
 }
 
-async function buildMessage(slot, dateStr) {
-  if (slot === CONFIRM_97_SLOT) {
-    return build1020ConfirmedMessage(dateStr);
+async function buildMessage(slot, dateStr, lockKey) {
+  if (CONFIRM_SLOT_CONFIG[slot]) {
+    return build1020ConfirmedMessage(slot, dateStr, lockKey);
   }
 
   if (slot === "09:35" || slot === "14:05") {
@@ -1073,9 +1141,14 @@ async function postToTelegram(text) {
 // --- Main Execution ---
 async function run() {
   const slot = resolveSlot();
+  const confirmCfg = CONFIRM_SLOT_CONFIG[slot];
+  if (confirmCfg?.forcedLabel) TARGET_SLOT_LABEL = confirmCfg.forcedLabel;
   const nowObj = new Date();
   const dateStr = getYangonDateString(nowObj);
-  const lockKey = `${dateStr}_${slot}`;
+  // Card-% slots (10:20, 15:00): one lock per slot and Lucky2D label
+  const lockKey = confirmCfg
+    ? `${dateStr}_${slot}_${TARGET_SLOT_LABEL.replace(/\s+/g, "")}`
+    : `${dateStr}_${slot}`;
   const usdHolidayLockKey = `${dateStr}_USD_${HOLIDAY_USD_SLOT}`;
 
   let sentSlots = readSentSlots(STATE_FILE);
@@ -1119,7 +1192,7 @@ async function run() {
     return;
   }
 
-  const message = await buildMessage(slot, dateStr);
+  const message = await buildMessage(slot, dateStr, lockKey);
   if (!message) {
     console.log(`[SKIP] No valid data for ${lockKey}`);
     return;
