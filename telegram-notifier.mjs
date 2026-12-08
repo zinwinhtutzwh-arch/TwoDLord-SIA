@@ -450,8 +450,9 @@ async function dumpPage(page, tag) {
       title: document.title,
       text: (document.body?.innerText || "").replace(/\s+/g, " ").slice(0, 600),
       buttons: [...document.querySelectorAll("button")]
-        .map((b) => (b.textContent || "").trim())
+        .map((b) => (b.outerHTML || "").slice(0, 160))
         .slice(0, 20),
+      modal: (document.querySelector(".modal, [role=dialog], ngb-modal-window, .swal2-popup")?.outerHTML || "none").slice(0, 1500),
       iframes: document.querySelectorAll("iframe").length
     }));
     console.warn(`[DUMP:${tag}] ${JSON.stringify(info)}`);
@@ -485,10 +486,13 @@ async function clickBet(page, label) {
 async function select1201Slot(page, stageLabel) {
   const clickedInfo = await page.evaluate(() => {
     const all = [...document.querySelectorAll("span, button, a, div, li, p, label")];
-    const match = all.find((el) => {
+    // The results table on the page also contains "12:01 PM" (earlier in the DOM).
+    // The slot picker (modal) is appended later, so take the LAST visible match.
+    const candidates = all.filter((el) => {
       const txt = (el.textContent || "").replace(/\s+/g, " ").trim();
-      return /^12:01(\s?PM)?$/i.test(txt);
+      return /^12:01(\s?PM)?$/i.test(txt) && el.getClientRects().length > 0;
     });
+    const match = candidates[candidates.length - 1];
     if (!match) {
       return { found: false, reason: "no exact 12:01 PM text node" };
     }
@@ -496,15 +500,19 @@ async function select1201Slot(page, stageLabel) {
     match.click();
     return {
       found: true,
+      matchCount: candidates.length,
       tag: match.tagName.toLowerCase(),
       className: match.className || "",
+      parentClass: match.parentElement?.className || "",
       outerHTML: (match.outerHTML || "").slice(0, 200)
     };
   });
 
   if (clickedInfo.found) {
     await page.waitForTimeout(1500);
-    console.log(`[SLOT:${stageLabel}] clicked=${clickedInfo.tag}.${clickedInfo.className}`);
+    console.log(
+      `[SLOT:${stageLabel}] matches=${clickedInfo.matchCount}, clicked=${clickedInfo.tag}.${clickedInfo.className}, parent=${clickedInfo.parentClass}, html=${clickedInfo.outerHTML}`
+    );
     return true;
   }
 
@@ -553,8 +561,9 @@ async function fetchCardPercentagesViaPlaywright() {
 
     // 3. Click the second "Bet" button
     await clickBet(page, "second");
-    await page.waitForURL(/\/d-page\/twod-bet/, { timeout: 15_000 }).catch(() => {
+    await page.waitForURL(/\/d-page\/twod-bet/, { timeout: 15_000 }).catch(async () => {
       console.warn(`[BET] URL did not change to twod-bet, current=${page.url()}`);
+      await dumpPage(page, "after-second-bet");
     });
 
     // 4. Wait for .card.numberCard elements and percentage widths to render
