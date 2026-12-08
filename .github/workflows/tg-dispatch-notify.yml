@@ -1,56 +1,30 @@
-name: Telegram Dispatch Notify
+name: Telegram Notifier Cron
 
 on:
-  repository_dispatch:
-    types: [tg-notify]
+  schedule:
+    - cron: "5 3 * * *"    # 09:35 MMT (Cleanup + 9:30 AM Modern/Internet)
+    - cron: "33 5 * * *"   # 12:03 MMT (12:01 PM Result)
+    - cron: "35 7 * * *"   # 14:05 MMT (2:00 PM Modern/Internet)
+    - cron: "2 10 * * *"   # 16:32 MMT (4:30 PM Result)
+    - cron: "30 11 * * *"  # 18:00 MMT (5:30 PM Update / Holiday USD)
   workflow_dispatch:
     inputs:
       slot:
-        description: "Slot to run (Asia/Yangon)"
+        description: "Slot to run (09:35, 12:03, 14:05, 16:32, 18:00)"
         required: true
-        default: "10:20"
+        default: "16:32"
         type: choice
         options:
           - "09:35"
-          - "10:20"
           - "12:03"
           - "14:05"
-          - "15:00"
           - "16:32"
           - "18:00"
       force:
-        description: "Force send even if already sent or holiday (true/false)"
+        description: "Force send even if already sent or holiday"
         required: false
-        default: "false"
-        type: choice
-        options:
-          - "false"
-          - "true"
-      target_label:
-        description: "10:20 slot only: Lucky2D time slot to read card % from (slot 15:00 always uses 04:30 PM)"
-        required: false
-        default: "12:01 PM"
-        type: choice
-        options:
-          - "12:01 PM"
-          - "04:30 PM"
-      threshold:
-        description: "10:20 slot only: confirm threshold % (production = 97)"
-        required: false
-        default: "97"
-        type: string
-      max_attempts:
-        description: "10:20 slot only: max poll attempts, 10 min apart (schedule uses 1)"
-        required: false
-        default: "1"
-        type: string
-  schedule:
-    # Asia/Yangon is UTC+6:30
-    # Every 10 mins from 10:30 AM to 11:40 AM MMT (04:00 - 05:10 UTC), Mon-Fri
-    - cron: "0,10,20,30,40,50 4 * * 1-5"
-    - cron: "0,10 5 * * 1-5"
-    # 3:00 PM MMT (08:30 UTC), Mon-Fri: 04:30 PM card %, 3 checks 15 min apart inside one run
-    - cron: "30 8 * * 1-5"
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -58,12 +32,6 @@ permissions:
 jobs:
   notify:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    # One job per slot at a time. Later runs of the same slot wait instead of running in parallel,
-    # so each run checks out the repo after the previous run pushed its sent-slot lock.
-    concurrency:
-      group: tg-notify-${{ inputs.slot || github.event.client_payload.slot || (github.event.schedule == '30 8 * * 1-5' && '15:00') || '10:20' }}
-      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -71,109 +39,58 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
-      - name: Resolve run parameters
-        id: meta
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          EV_SCHEDULE: ${{ github.event.schedule }}
-          IN_SLOT: ${{ inputs.slot }}
-          IN_FORCE: ${{ inputs.force }}
-          IN_LABEL: ${{ inputs.target_label }}
-          IN_THRESHOLD: ${{ inputs.threshold }}
-          IN_ATTEMPTS: ${{ inputs.max_attempts }}
-          RD_SLOT: ${{ github.event.client_payload.slot }}
-          RD_FORCE: ${{ github.event.client_payload.force }}
-          RD_LABEL: ${{ github.event.client_payload.target_label }}
+      - name: Resolve slot
+        id: resolve_slot
+        shell: bash
         run: |
-          # Production defaults (schedule and anything not overridden)
-          slot="10:20"
-          force="false"
-          label="12:01 PM"
-          threshold="97"
-          attempts="1"
-          interval_ms="600000"
-
-          # The 08:30 UTC cron is the 3:00 PM (MMT) run for the 04:30 PM label
-          if [ "$EVENT_NAME" = "schedule" ] && [ "$EV_SCHEDULE" = "30 8 * * 1-5" ]; then
-            slot="15:00"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            SLOT="${{ inputs.slot }}"
+          else
+            case "${{ github.event.schedule }}" in
+              "5 3 * * *")   SLOT="09:35" ;;
+              "33 5 * * *")  SLOT="12:03" ;;
+              "35 7 * * *")  SLOT="14:05" ;;
+              "2 10 * * *")  SLOT="16:32" ;;
+              "30 11 * * *") SLOT="18:00" ;;
+              *)
+                echo "Unknown schedule: ${{ github.event.schedule }}"
+                exit 1
+                ;;
+            esac
           fi
+          echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            slot="$IN_SLOT"
-            force="$IN_FORCE"
-            label="$IN_LABEL"
-            threshold="$IN_THRESHOLD"
-            attempts="$IN_ATTEMPTS"
-          elif [ "$EVENT_NAME" = "repository_dispatch" ]; then
-            slot="${RD_SLOT:-10:20}"
-            force="${RD_FORCE:-false}"
-            label="${RD_LABEL:-12:01 PM}"
-            attempts="10"
-          fi
-
-          # Slot 15:00: 3 checks, 15 min apart (manual runs keep their own max_attempts input)
-          if [ "$slot" = "15:00" ]; then
-            interval_ms="900000"
-            if [ "$EVENT_NAME" != "workflow_dispatch" ]; then attempts="3"; fi
-          fi
-
-          # Validate free-text values before they reach the script
-          label_re='^[0-9]{1,2}:[0-9]{2} (AM|PM)$'
-          if ! [[ "$label" =~ $label_re ]]; then echo "::warning::Invalid label '$label', using 12:01 PM"; label="12:01 PM"; fi
-          if ! [[ "$threshold" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then echo "::warning::Invalid threshold '$threshold', using 97"; threshold="97"; fi
-          if ! [[ "$attempts" =~ ^[0-9]+$ ]]; then echo "::warning::Invalid attempts '$attempts', using 10"; attempts="10"; fi
-
-          {
-            echo "slot=$slot"
-            echo "force=$force"
-            echo "label=$label"
-            echo "threshold=$threshold"
-            echo "attempts=$attempts"
-            echo "interval_ms=$interval_ms"
-          } >> "$GITHUB_OUTPUT"
-          echo "Resolved: slot=$slot force=$force label=$label threshold=$threshold attempts=$attempts interval_ms=$interval_ms"
-
-      - name: Install Playwright and Chromium (10:20 and 15:00 slots)
-        if: steps.meta.outputs.slot == '10:20' || steps.meta.outputs.slot == '15:00'
-        run: |
-          npm install --no-save playwright
-          npx playwright install --with-deps chromium
-
-      - name: Run Telegram Notifier
+      - name: Run telegram-notifier
+        shell: bash
         env:
-          SLOT: ${{ steps.meta.outputs.slot }}
-          FORCE_SEND: ${{ steps.meta.outputs.force }}
-          TARGET_SLOT_LABEL: ${{ steps.meta.outputs.label }}
-          CONFIRM_THRESHOLD_PCT: ${{ steps.meta.outputs.threshold }}
-          MAX_POLL_ATTEMPTS: ${{ steps.meta.outputs.attempts }}
-          POLL_INTERVAL_MS: ${{ steps.meta.outputs.interval_ms }}
+          SLOT: ${{ steps.resolve_slot.outputs.slot }}
+          FORCE_SEND: ${{ inputs.force || 'false' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          WORKER_1_URL: ${{ vars.WORKER_1_URL || secrets.WORKER_1_URL }}
-          WORKER_2_URL: ${{ vars.WORKER_2_URL || secrets.WORKER_2_URL }}
+          WORKER_1_URL: ${{ secrets.WORKER_1_URL }}
+          WORKER_2_URL: ${{ secrets.WORKER_2_URL }}
           SHEET_DOGET_URL: ${{ secrets.SHEET_DOGET_URL }}
-          CARD_PERCENT_URL: ${{ vars.CARD_PERCENT_URL || secrets.CARD_PERCENT_URL }}
-          APP_DOWNLOAD_URL: ${{ vars.APP_DOWNLOAD_URL || secrets.APP_DOWNLOAD_URL }}
-        run: node telegram-notifier.mjs --slot "$SLOT"
-
-      - name: Commit and push sent slot state if changed
+          HOLIDAY_API_URL: ${{ secrets.HOLIDAY_API_URL }}
+          MARKET_HOURS_SET_URL: ${{ secrets.MARKET_HOURS_SET_URL }}
+          APP_DOWNLOAD_URL: ${{ secrets.APP_DOWNLOAD_URL }}
+          STATE_FILE: state/sent_slots.json
         run: |
-          if [ ! -f state/sent_slots.json ]; then
-            echo "No state/sent_slots.json file generated; nothing to push."
-            exit 0
+          if [ "${{ inputs.force }}" = "true" ]; then
+            node telegram-notifier.mjs --slot "$SLOT" --force
+          else
+            node telegram-notifier.mjs --slot "$SLOT"
           fi
-          if git diff --quiet -- state/sent_slots.json 2>/dev/null && git ls-files --error-unmatch state/sent_slots.json >/dev/null 2>&1; then
-            echo "No state changes to push."
-            exit 0
+
+      - name: Commit updated state/sent_slots.json
+        if: success()
+        shell: bash
+        run: |
+          if [ -n "$(git status --porcelain state/sent_slots.json 2>/dev/null)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state/sent_slots.json
+            git commit -m "chore: update sent_slots state for ${{ steps.resolve_slot.outputs.slot }}"
+            git push
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add state/sent_slots.json
-          git commit -m "chore(tg): lock sent slot [skip ci]"
-          for attempt in 1 2 3; do
-            git pull --rebase --autostash origin HEAD && git push && exit 0
-            sleep 2
-          done
-          exit 1
