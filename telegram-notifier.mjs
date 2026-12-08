@@ -46,6 +46,10 @@ function isValidValue(val) {
   );
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function getYangonDateString(dateObj = new Date()) {
   return new Intl.DateTimeFormat("en-CA", {
     timeZone: "Asia/Yangon",
@@ -117,6 +121,33 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 15_000) {
   } finally {
     clearTimeout(timeoutId);
   }
+}
+
+async function fetchWithRetry(url, options = {}, { retries = 3, delayMs = 10_000, timeoutMs = 15_000 } = {}) {
+  const retryStatuses = new Set([429, 500, 502, 503, 504]);
+  let lastError;
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const res = await fetchWithTimeout(url, options, timeoutMs);
+      if (retryStatuses.has(res.status) && attempt < retries) {
+        console.warn(`[RETRY] HTTP ${res.status} (retry ${attempt + 1}/${retries}), retrying in ${delayMs}ms...`);
+        await sleep(delayMs);
+        continue;
+      }
+      return res;
+    } catch (err) {
+      lastError = err;
+      if (attempt < retries) {
+        const cause = err?.cause?.code || err?.cause?.message || err.message;
+        console.warn(`[RETRY] ${cause} (retry ${attempt + 1}/${retries}), retrying in ${delayMs}ms...`);
+        await sleep(delayMs);
+        continue;
+      }
+    }
+  }
+
+  throw lastError;
 }
 
 async function fetchLucky2dHolidays() {
@@ -302,13 +333,13 @@ function writeSentSlot(filePath, key, baseData = null) {
 }
 
 async function fetchJson(url) {
-  const res = await fetchWithTimeout(url, { headers: { Accept: "application/json" } });
+  const res = await fetchWithRetry(url, { headers: { Accept: "application/json" } });
   if (!res.ok) throw new Error(`HTTP ${res.status} from ${url}`);
   return res.json();
 }
 
 async function fetchText(url) {
-  const res = await fetchWithTimeout(url, { redirect: "follow" });
+  const res = await fetchWithRetry(url, { redirect: "follow" });
   if (!res.ok) throw new Error(`HTTP ${res.status} from ${url}`);
   return res.text();
 }
@@ -544,7 +575,7 @@ async function postToTelegram(text) {
 
   const safeText = fitTelegramLimit(text);
   const endpoint = `https://api.telegram.org/bot${BOT_TOKEN}/sendMessage`;
-  const res = await fetchWithTimeout(endpoint, {
+  const res = await fetchWithRetry(endpoint, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
