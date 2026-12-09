@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Local test: read lucky2d card 00-99 percentages for one time slot (default 12:01 PM).
-A triplet (e.g. 7-8-9) is confirmed when ALL 30 cards of its 3 tens-digits are above the threshold (default 90).
+A triplet (e.g. 7-8-9) is confirmed when ALL 30 cards of its 3 tens-digits are above the threshold (default 80).
 
 Setup (once):
     pip install playwright
@@ -290,7 +290,7 @@ def run_manual(context, page, args, out: Path) -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--label", default="12:01 PM", help="slot label, e.g. \"12:01 PM\"")
-    ap.add_argument("--threshold", type=float, default=90.0, help="every one of the 30 cards must be STRICTLY above this")
+    ap.add_argument("--threshold", type=float, default=80.0, help="every one of the 30 cards must be STRICTLY above this")
     ap.add_argument("--headless", action="store_true", help="run headless (like GitHub Actions)")
     ap.add_argument("--manual", action="store_true", help="you click manually; script records network + scrapes at the end")
     ap.add_argument("--no-fallback", action="store_true", help="do not goto twod-bet if the second Bet does not navigate")
