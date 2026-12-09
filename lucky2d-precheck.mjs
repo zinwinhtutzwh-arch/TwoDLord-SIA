@@ -5,7 +5,7 @@
 // (weekend + Lucky2D holiday API + SET market holidays) so both stay consistent.
 //
 // Env:
-//   EVENT_NAME   github.event_name ("schedule" enforces the 10:30-11:45 MMT window)
+//   EVENT_NAME   github.event_name (informational)
 //   FORCE_SEND   "true" = skip every check
 //   SLOT_LABEL   default "12:01 PM"
 //   STATE_FILE   default state/lucky2d_sent.json
@@ -21,7 +21,7 @@ const SLOT_LABEL = (process.env.SLOT_LABEL || "12:01 PM").trim();
 const EVENT_NAME = process.env.EVENT_NAME || "";
 const FORCE_SEND = process.env.FORCE_SEND === "true" || process.argv.includes("--force");
 
-// Scheduled runs only count inside this MMT window (cron delays can push a run past the cutoff).
+// Every non-forced run (GitHub schedule OR cron-job.org -> workflow_dispatch) only counts inside this MMT window.
 const WINDOW_START_MIN = 10 * 60 + 30; // 10:30
 const CUTOFF_MIN = 11 * 60 + 45; // 11:45
 
@@ -278,10 +278,10 @@ async function main() {
   const now = new Date();
   const dateStr = getYangonDateString(now);
 
-  if (EVENT_NAME === "schedule") {
+  {
     const nowMin = getYangonMinutesOfDay(now);
     if (nowMin < WINDOW_START_MIN || nowMin > CUTOFF_MIN) {
-      return setOutput("false", `outside window: now ${fmtMin(nowMin)} MMT, allowed ${fmtMin(WINDOW_START_MIN)}-${fmtMin(CUTOFF_MIN)}`);
+      return setOutput("false", `outside window: now ${fmtMin(nowMin)} MMT, allowed ${fmtMin(WINDOW_START_MIN)}-${fmtMin(CUTOFF_MIN)} (${EVENT_NAME || "local"})`);
     }
   }
 
