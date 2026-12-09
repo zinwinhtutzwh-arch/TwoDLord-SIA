@@ -25,7 +25,15 @@ const RESULT_FILE = path.resolve(process.env.RESULT_FILE || "out_lucky2d/result.
 const STATE_FILE = path.resolve(process.env.STATE_FILE || "state/lucky2d_sent.json");
 const FORCE_SEND = process.env.FORCE_SEND === "true" || process.argv.includes("--force");
 
-const TITLE = "မနက်ပိုင်း ဟော့ထိပ်";
+const TITLE = "🕛 မနက်ပိုင်း ဟော့ထိပ်";
+
+// 🕛 မနက်ပိုင်း ဟော့ထိပ်
+// 📅 2026-12-09
+//
+// 7-8-9
+function buildMessage(label, dateStr, isTest = false) {
+  return `${isTest ? "[TEST] " : ""}${TITLE}\n📅 ${dateStr}\n\n${label}`;
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -98,10 +106,10 @@ async function main() {
 
   let text;
   if (result.confirmed && result.best_triplet) {
-    text = `${TITLE} - ${result.best_triplet.label}`;
+    text = buildMessage(result.best_triplet.label, dateStr);
     console.log(`[INFO] Confirmed: ${JSON.stringify(result.best_triplet)}`);
   } else if (FORCE_SEND && result.closest) {
-    text = `[TEST] ${TITLE} - ${result.closest.label}`;
+    text = buildMessage(result.closest.label, dateStr, true);
     console.log(`[INFO] Not confirmed, FORCE_SEND -> sending closest: ${JSON.stringify(result.closest)}`);
   } else {
     const c = result.closest;
@@ -113,7 +121,7 @@ async function main() {
   }
 
   await postToTelegram(text);
-  console.log(`[OK] Sent: ${text}`);
+  console.log(`[OK] Sent:\n${text}`);
 
   if (!text.startsWith("[TEST]")) {
     state[lockKey] = new Date().toISOString();
