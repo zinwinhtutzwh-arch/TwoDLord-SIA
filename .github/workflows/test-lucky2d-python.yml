@@ -10,10 +10,9 @@ on:
       label:
         description: "Lucky2D time slot to read"
         required: true
-        default: "04:30 PM"
+        default: "12:01 PM"
         type: choice
         options:
-          - "04:30 PM"
           - "12:01 PM"
       no_fallback:
         description: "true = do NOT goto twod-bet if the second Bet does not navigate (shows the real behaviour)"
