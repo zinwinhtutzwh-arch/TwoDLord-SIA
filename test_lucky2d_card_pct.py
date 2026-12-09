@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
 Local test: read lucky2d card 00-99 percentages for one time slot (default 12:01 PM).
+A triplet (e.g. 7-8-9) is confirmed when ALL 30 cards of its 3 tens-digits are above the threshold (default 90).
 
 Setup (once):
     pip install playwright
@@ -126,6 +127,7 @@ JS_EXTRACT = """
   for (let i = 0; i < 100; i++) out[String(i).padStart(2, '0')] = 0;
   const cards = document.querySelectorAll('.card.numberCard');
   let maxPct = 0, sampleBar = '';
+  const seen = new Set();
   for (const card of cards) {
     const raw = (card.querySelector('p.number')?.textContent || '').trim();
     if (!/^(0\\d|[1-9]\\d)$/.test(raw)) continue;
@@ -141,27 +143,39 @@ JS_EXTRACT = """
       }
     }
     out[raw] = pct;
+    seen.add(raw);
     if (pct > maxPct) maxPct = pct;
   }
-  return { url: location.href, cardCount: cards.length, maxPct, sampleBar, map: out };
+  return { url: location.href, cardCount: cards.length, parsed: seen.size, maxPct, sampleBar, map: out };
 }
 """
 
 
 def evaluate(pct_map: dict, threshold: float) -> dict:
-    above = {k: v for k, v in pct_map.items() if v > threshold}
-    digit_sums = [round(sum(pct_map[f"{d}{u}"] for u in range(10)), 4) for d in range(10)]
-    best = None
+    """A triplet a-b-c covers 30 cards (tens digit a, b or c, units 0-9).
+    It is confirmed only if EVERY one of those 30 cards is > threshold.
+    If several triplets qualify, the one with the highest average % wins."""
+    candidates = []
     for a, b, c in SEQUENTIAL_TRIPLETS:
-        combined = round(digit_sums[a] + digit_sums[b] + digit_sums[c], 4)
-        if best is None or combined > best["combined_pct"]:
-            best = {"label": f"{a}-{b}-{c}", "combined_pct": combined}
+        cells = [f"{d}{u}" for d in (a, b, c) for u in range(10)]
+        vals = [pct_map[k] for k in cells]
+        candidates.append(
+            {
+                "label": f"{a}-{b}-{c}",
+                "avg_pct": round(sum(vals) / len(vals), 4),
+                "min_pct": min(vals),
+                "all_above": all(v > threshold for v in vals),
+            }
+        )
+    qualified = [c for c in candidates if c["all_above"]]
+    best = max(qualified, key=lambda c: c["avg_pct"]) if qualified else None
+    closest = max(candidates, key=lambda c: (c["min_pct"], c["avg_pct"]))
     return {
         "threshold": threshold,
-        "confirmed": bool(above),
-        "above_threshold": above,
-        "digit_sums": digit_sums,
+        "confirmed": best is not None,
         "best_triplet": best,
+        "closest": closest,
+        "candidates": candidates,
     }
 
 
@@ -182,6 +196,10 @@ def scrape(page, out: Path, threshold: float):
     log(f"[SCRAPE] url={data['url']} cards={data['cardCount']} maxPct={data['maxPct']}% bar={data['sampleBar']}")
     snap(page, out, "scrape_ok")
 
+    if data["parsed"] < 100:
+        log(f"[SCRAPE] only {data['parsed']}/100 numbered cards parsed - treating as scrape failure")
+        return None
+
     result = evaluate(data["map"], threshold)
     result["map"] = data["map"]
     result["url"] = data["url"]
@@ -189,12 +207,13 @@ def scrape(page, out: Path, threshold: float):
 
     top = sorted(data["map"].items(), key=lambda kv: kv[1], reverse=True)[:10]
     log("[RESULT] top 10 cards: " + ", ".join(f"{k}:{v:.2f}%" for k, v in top))
-    log(f"[RESULT] confirmed(>{threshold}%)={result['confirmed']} best_triplet={result['best_triplet']}")
+    log(f"[RESULT] confirmed(all 30 cards >{threshold}%)={result['confirmed']} best={result['best_triplet']}")
+    log(f"[RESULT] closest={result['closest']}")
     return result
 
 
 # ---------- flows ----------
-def run_auto(context, page, args, out: Path) -> None:
+def run_auto(context, page, args, out: Path) -> bool:
     page.goto(ENTRY_URL, wait_until="domcontentloaded", timeout=30_000)
     try:
         page.wait_for_load_state("networkidle", timeout=15_000)
@@ -205,7 +224,7 @@ def run_auto(context, page, args, out: Path) -> None:
     # First Bet
     if not click_last_visible(page, bet_locator(page), "first Bet"):
         log("[ERROR] first Bet button not found")
-        return
+        return False
     page.wait_for_timeout(1500)
     snap(page, out, "02_after_first_bet")
 
@@ -213,7 +232,7 @@ def run_auto(context, page, args, out: Path) -> None:
     slot_loc = page.locator("span.bet-button").filter(has_text=args.label)
     if not click_last_visible(page, slot_loc, f"slot {args.label}"):
         log(f"[ERROR] slot {args.label} not found in span.bet-button")
-        return
+        return False
     page.wait_for_timeout(800)
     snap(page, out, "03_after_slot")
     try:
@@ -225,7 +244,7 @@ def run_auto(context, page, args, out: Path) -> None:
     # Second Bet (inside modal)
     if not click_last_visible(page, bet_locator(page), "second Bet"):
         log("[ERROR] second Bet button not found")
-        return
+        return False
 
     try:
         page.wait_for_url(re.compile(r"/d-page/twod-bet"), timeout=12_000)
@@ -245,7 +264,7 @@ def run_auto(context, page, args, out: Path) -> None:
             log(f"[STORAGE] {json.dumps(storage)}")
             if args.no_fallback:
                 log("[BET] fallback disabled (--no-fallback); stopping")
-                return
+                return False
             log(f"[BET] fallback: goto {BET_URL}")
             page.goto(BET_URL, wait_until="domcontentloaded", timeout=30_000)
         try:
@@ -253,10 +272,10 @@ def run_auto(context, page, args, out: Path) -> None:
         except PWTimeout:
             pass
 
-    scrape(page, out, args.threshold)
+    return scrape(page, out, args.threshold) is not None
 
 
-def run_manual(context, page, args, out: Path) -> None:
+def run_manual(context, page, args, out: Path) -> bool:
     page.goto(ENTRY_URL, wait_until="domcontentloaded", timeout=30_000)
     log("\n[MANUAL] Browser is open. Do the flow yourself:")
     log(f"[MANUAL]   Bet -> choose {args.label} -> Bet (in modal) -> wait for the card page")
@@ -265,13 +284,13 @@ def run_manual(context, page, args, out: Path) -> None:
     # use whichever tab currently shows the cards
     target = next((p for p in context.pages if "/d-page/twod-bet" in p.url), page)
     snap(target, out, "manual_final")
-    scrape(target, out, args.threshold)
+    return scrape(target, out, args.threshold) is not None
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--label", default="12:01 PM", help="slot label, e.g. \"12:01 PM\"")
-    ap.add_argument("--threshold", type=float, default=97.0)
+    ap.add_argument("--threshold", type=float, default=90.0, help="every one of the 30 cards must be STRICTLY above this")
     ap.add_argument("--headless", action="store_true", help="run headless (like GitHub Actions)")
     ap.add_argument("--manual", action="store_true", help="you click manually; script records network + scrapes at the end")
     ap.add_argument("--no-fallback", action="store_true", help="do not goto twod-bet if the second Bet does not navigate")
@@ -282,6 +301,7 @@ def main() -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "net_log.txt").write_text("", encoding="utf-8")
+    (out / "result.json").unlink(missing_ok=True)  # never reuse a stale result
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
@@ -305,11 +325,15 @@ def main() -> int:
 
         context.on("page", on_new_page)
 
+        ok = False
         try:
             if args.manual:
-                run_manual(context, page, args, out)
+                ok = run_manual(context, page, args, out)
             else:
-                run_auto(context, page, args, out)
+                ok = run_auto(context, page, args, out)
+        except Exception as e:  # noqa: BLE001
+            log(f"[FATAL] {type(e).__name__}: {e}")
+            snap(page, out, "fatal")
         finally:
             if not args.headless:
                 log("[DONE] Press ENTER to close the browser.")
@@ -318,7 +342,7 @@ def main() -> int:
                 except EOFError:
                     pass
             browser.close()
-    return 0
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
