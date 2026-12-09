@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
-Local test: read lucky2d card 00-99 percentages for one time slot (default 04:30 PM).
+Local test: read lucky2d card 00-99 percentages for one time slot (default 12:01 PM).
 
 Setup (once):
     pip install playwright
     playwright install chromium
 
 Usage:
-    python test_lucky2d_card_pct.py                      # headed browser, slot 04:30 PM, auto clicks
-    python test_lucky2d_card_pct.py --label "12:01 PM"   # other slot
+    python test_lucky2d_card_pct.py                      # headed browser, slot 12:01 PM, auto clicks
+    python test_lucky2d_card_pct.py --label "12:01 PM"   # explicit slot
     python test_lucky2d_card_pct.py --headless           # same as GitHub Actions
     python test_lucky2d_card_pct.py --manual             # YOU click through in the browser, script only records
 
@@ -270,7 +270,7 @@ def run_manual(context, page, args, out: Path) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--label", default="04:30 PM", help='slot label, e.g. "04:30 PM" or "12:01 PM"')
+    ap.add_argument("--label", default="12:01 PM", help="slot label, e.g. \"12:01 PM\"")
     ap.add_argument("--threshold", type=float, default=97.0)
     ap.add_argument("--headless", action="store_true", help="run headless (like GitHub Actions)")
     ap.add_argument("--manual", action="store_true", help="you click manually; script records network + scrapes at the end")
