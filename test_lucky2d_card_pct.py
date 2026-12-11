@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """
 Local test: read lucky2d card 00-99 percentages for one time slot (default 12:01 PM).
-A triplet (e.g. 7-8-9) is confirmed when ALL 30 cards of its 3 tens-digits are above the threshold (default 80).
+A triplet (e.g. 8-9-0) is confirmed when ALL 30 cards of its 3 tens-digits are above the threshold (default 80).
+
+Card rules (learned from the site):
+    - .progress-bar with width:NN%  -> NN %
+    - NO .progress-bar on the card  -> FULL (100 %)  (white card, bar removed once it is full)
 
 Setup (once):
     pip install playwright
@@ -12,9 +16,10 @@ Usage:
     python test_lucky2d_card_pct.py --label "12:01 PM"   # explicit slot
     python test_lucky2d_card_pct.py --headless           # same as GitHub Actions
     python test_lucky2d_card_pct.py --manual             # YOU click through in the browser, script only records
+    python test_lucky2d_card_pct.py --min-count 27       # accept a triplet if at least 27 of 30 cards are above threshold
 
 Outputs go to ./out_lucky2d/ :
-    net/NNN_*.json     every XHR/fetch JSON response body (look here for the percentage API)
+    net/NNN_*.json     every XHR/fetch JSON response body
     net_log.txt        one line per XHR/fetch call (status, method, url)
     *.png / *.html     screenshots + page dumps per stage
     result.json        parsed 00-99 map + triplet evaluation (if cards were read)
@@ -121,57 +126,68 @@ def attach_diagnostics(page, tag: str, out: Path, counter: dict) -> None:
     page.on("response", on_response)
 
 
+# NOTE: a card with NO .progress-bar is FULL (100%).
 JS_EXTRACT = """
 () => {
   const out = {};
   for (let i = 0; i < 100; i++) out[String(i).padStart(2, '0')] = 0;
   const cards = document.querySelectorAll('.card.numberCard');
-  let maxPct = 0, sampleBar = '';
+  let maxPct = 0, sampleBar = '', barCount = 0;
+  const noBar = [];
   const seen = new Set();
   for (const card of cards) {
     const raw = (card.querySelector('p.number')?.textContent || '').trim();
     if (!/^(0\\d|[1-9]\\d)$/.test(raw)) continue;
     const bar = card.querySelector('.progress-bar');
-    if (!sampleBar && bar) sampleBar = (bar.outerHTML || '').slice(0, 180);
     let pct = 0;
     if (bar) {
+      barCount++;
+      if (!sampleBar) sampleBar = (bar.outerHTML || '').slice(0, 180);
       const m = (bar.getAttribute('style') || '').match(/width\\s*:\\s*([\\d.]+)\\s*%/i);
       if (m) pct = parseFloat(m[1]);
       else {
         const a = parseFloat(bar.getAttribute('aria-valuenow') || '');
         if (Number.isFinite(a)) pct = a;
       }
+    } else {
+      pct = 100;          // no bar = full
+      noBar.push(raw);
     }
     out[raw] = pct;
     seen.add(raw);
     if (pct > maxPct) maxPct = pct;
   }
-  return { url: location.href, cardCount: cards.length, parsed: seen.size, maxPct, sampleBar, map: out };
+  return { url: location.href, cardCount: cards.length, parsed: seen.size, maxPct, sampleBar, barCount, noBar, map: out };
 }
 """
 
 
-def evaluate(pct_map: dict, threshold: float) -> dict:
+def evaluate(pct_map: dict, threshold: float, min_count: int = 30) -> dict:
     """A triplet a-b-c covers 30 cards (tens digit a, b or c, units 0-9).
-    It is confirmed only if EVERY one of those 30 cards is > threshold.
-    If several triplets qualify, the one with the highest average % wins."""
+    It is confirmed if at least `min_count` (default 30 = all) of those cards are > threshold.
+    If several triplets qualify, the one with the most cards above threshold, then highest average %, wins."""
     candidates = []
     for a, b, c in SEQUENTIAL_TRIPLETS:
         cells = [f"{d}{u}" for d in (a, b, c) for u in range(10)]
         vals = [pct_map[k] for k in cells]
+        failing = {k: pct_map[k] for k in cells if pct_map[k] <= threshold}
+        count_above = len(cells) - len(failing)
         candidates.append(
             {
                 "label": f"{a}-{b}-{c}",
                 "avg_pct": round(sum(vals) / len(vals), 4),
                 "min_pct": min(vals),
-                "all_above": all(v > threshold for v in vals),
+                "count_above": count_above,
+                "failing": failing,
+                "all_above": count_above >= min_count,
             }
         )
     qualified = [c for c in candidates if c["all_above"]]
-    best = max(qualified, key=lambda c: c["avg_pct"]) if qualified else None
-    closest = max(candidates, key=lambda c: (c["min_pct"], c["avg_pct"]))
+    best = max(qualified, key=lambda c: (c["count_above"], c["avg_pct"])) if qualified else None
+    closest = max(candidates, key=lambda c: (c["count_above"], c["avg_pct"]))
     return {
         "threshold": threshold,
+        "min_count": min_count,
         "confirmed": best is not None,
         "best_triplet": best,
         "closest": closest,
@@ -179,7 +195,7 @@ def evaluate(pct_map: dict, threshold: float) -> dict:
     }
 
 
-def scrape(page, out: Path, threshold: float):
+def scrape(page, out: Path, threshold: float, min_count: int = 30):
     try:
         page.wait_for_selector(".card.numberCard", state="attached", timeout=25_000)
     except PWTimeout:
@@ -190,24 +206,34 @@ def scrape(page, out: Path, threshold: float):
         page.wait_for_selector('.progress-bar[style*="width"]', state="attached", timeout=15_000)
     except PWTimeout:
         log("[SCRAPE] progress-bar width never appeared")
-    page.wait_for_timeout(1000)
+    page.wait_for_timeout(1500)
 
     data = page.evaluate(JS_EXTRACT)
-    log(f"[SCRAPE] url={data['url']} cards={data['cardCount']} maxPct={data['maxPct']}% bar={data['sampleBar']}")
+    log(
+        f"[SCRAPE] url={data['url']} cards={data['cardCount']} "
+        f"bars={data['barCount']} maxPct={data['maxPct']}% bar={data['sampleBar']}"
+    )
+    log(f"[SCRAPE] cards WITHOUT bar (treated as 100% full): {data['noBar']}")
     snap(page, out, "scrape_ok")
 
     if data["parsed"] < 100:
         log(f"[SCRAPE] only {data['parsed']}/100 numbered cards parsed - treating as scrape failure")
         return None
 
-    result = evaluate(data["map"], threshold)
+    if data["barCount"] == 0:
+        # Every card without a bar would read as 100% -> false positive. Page probably not loaded properly.
+        log("[SCRAPE] no progress bars found at all - page not rendered properly, treating as scrape failure")
+        return None
+
+    result = evaluate(data["map"], threshold, min_count)
     result["map"] = data["map"]
+    result["no_bar_cards"] = data["noBar"]
     result["url"] = data["url"]
     (out / "result.json").write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
 
     top = sorted(data["map"].items(), key=lambda kv: kv[1], reverse=True)[:10]
     log("[RESULT] top 10 cards: " + ", ".join(f"{k}:{v:.2f}%" for k, v in top))
-    log(f"[RESULT] confirmed(all 30 cards >{threshold}%)={result['confirmed']} best={result['best_triplet']}")
+    log(f"[RESULT] confirmed(>= {min_count} of 30 cards >{threshold}%)={result['confirmed']} best={result['best_triplet']}")
     log(f"[RESULT] closest={result['closest']}")
     return result
 
@@ -272,7 +298,7 @@ def run_auto(context, page, args, out: Path) -> bool:
         except PWTimeout:
             pass
 
-    return scrape(page, out, args.threshold) is not None
+    return scrape(page, out, args.threshold, args.min_count) is not None
 
 
 def run_manual(context, page, args, out: Path) -> bool:
@@ -284,13 +310,14 @@ def run_manual(context, page, args, out: Path) -> bool:
     # use whichever tab currently shows the cards
     target = next((p for p in context.pages if "/d-page/twod-bet" in p.url), page)
     snap(target, out, "manual_final")
-    return scrape(target, out, args.threshold) is not None
+    return scrape(target, out, args.threshold, args.min_count) is not None
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--label", default="12:01 PM", help="slot label, e.g. \"12:01 PM\"")
-    ap.add_argument("--threshold", type=float, default=80.0, help="every one of the 30 cards must be STRICTLY above this")
+    ap.add_argument("--threshold", type=float, default=80.0, help="a card counts only if STRICTLY above this")
+    ap.add_argument("--min-count", type=int, default=30, help="how many of the 30 cards must be above threshold (default 30 = all)")
     ap.add_argument("--headless", action="store_true", help="run headless (like GitHub Actions)")
     ap.add_argument("--manual", action="store_true", help="you click manually; script records network + scrapes at the end")
     ap.add_argument("--no-fallback", action="store_true", help="do not goto twod-bet if the second Bet does not navigate")
