@@ -3,7 +3,8 @@ import * as cheerio from "cheerio";
 const CF_ACCOUNT_ID = process.env.CF_ACCOUNT_ID;
 const CF_NAMESPACE_ID = process.env.CF_NAMESPACE_ID;
 const CF_API_TOKEN = process.env.CF_API_TOKEN;
-const MODE = process.env.MODE || "update"; // "reset" or "update"
+const MODE = process.env.MODE || "update"; // "reset", "update" or "info"
+const SHEET_DOGET_URL = process.env.SHEET_DOGET_URL || "";
 
 const KV_BASE_URL = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${CF_NAMESPACE_ID}/values`;
 
@@ -16,8 +17,9 @@ async function kvGet(key) {
   return await res.text();
 }
 
-async function kvPut(key, value) {
-  const res = await fetch(`${KV_BASE_URL}/${key}`, {
+async function kvPut(key, value, { expirationTtl } = {}) {
+  const qs = expirationTtl ? `?expiration_ttl=${expirationTtl}` : "";
+  const res = await fetch(`${KV_BASE_URL}/${key}${qs}`, {
     method: "PUT",
     headers: {
       Authorization: `Bearer ${CF_API_TOKEN}`,
@@ -261,8 +263,97 @@ async function fetch3DDataWithRetry() {
   return null;
 }
 
+// --- Market Info (SIA MARKET ANALYSIS card) ---
+const MARKET_INFO_KEY = "market_info_html";
+const MARKET_INFO_TTL = 4 * 24 * 60 * 60; // 4 ရက် (သောကြာ -> တနင်္လာ ကြားမှာ မပျက်အောင်)
+
+function unescapeDeep(str) {
+  let out = String(str);
+  for (let i = 0; i < 4; i++) {
+    out = out
+      .replace(/\\\\\//g, "/")
+      .replace(/\\\/\//g, "/")
+      .replace(/\\\//g, "/")
+      .replace(/\\\\"/g, '"')
+      .replace(/\\"/g, '"')
+      .replace(/\\x3c/gi, "<")
+      .replace(/\\x3e/gi, ">")
+      .replace(/\\x3d/gi, "=")
+      .replace(/\\x22/gi, '"')
+      .replace(/\\x26/gi, "&")
+      .replace(/\\x27/gi, "'")
+      .replace(/\\x7b/gi, "{")
+      .replace(/\\x7d/gi, "}")
+      .replace(/\\n/g, "\n")
+      .replace(/\\r/g, "")
+      .replace(/\\t/g, " ");
+  }
+  return out;
+}
+
+// Sheet response (JSON / userHtml sandbox payload / plain HTML) ထဲက card HTML ကို tag မဖယ်ဘဲ ထုတ်ယူ
+function extractCardHtml(raw) {
+  let src = String(raw ?? "");
+  try {
+    const parsed = JSON.parse(src);
+    if (parsed && typeof parsed === "object") {
+      if (parsed.status && parsed.status !== "success") return null;
+      src = parsed.html ?? parsed.card ?? parsed.data ?? src;
+    }
+  } catch {
+    // raw response သို့မဟုတ် userHtml sandbox payload
+  }
+
+  let html = unescapeDeep(typeof src === "string" ? src : JSON.stringify(src));
+
+  const startIdx = html.indexOf('"userHtml"');
+  if (startIdx !== -1) {
+    const after = html.slice(startIdx + '"userHtml"'.length);
+    const endIdx = after.indexOf('"ncc"');
+    html = (endIdx !== -1 ? after.slice(0, endIdx) : after)
+      .replace(/^\s*:\s*"?/, "")
+      .replace(/"?\s*,?\s*$/, "");
+  }
+
+  html = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "");
+  const first = html.indexOf("<");
+  const last = html.lastIndexOf(">");
+  if (first === -1 || last <= first) return null;
+  html = html.slice(first, last + 1).trim();
+
+  if (!/SIA MARKET ANALYSIS/i.test(html)) return null;
+  if (html.length > 200000) return null;
+  return html;
+}
+
+async function updateMarketInfo() {
+  if (!SHEET_DOGET_URL) throw new Error("Missing SHEET_DOGET_URL environment variable");
+
+  const res = await fetch(SHEET_DOGET_URL, { redirect: "follow", signal: AbortSignal.timeout(30000) });
+  if (!res.ok) throw new Error(`Sheet fetch failed: HTTP ${res.status}`);
+
+  const raw = await res.text();
+  const html = extractCardHtml(raw);
+
+  if (!html) {
+    // card မမှန်ရင် KV ကို မထိ (အဟောင်းကို ဆက်ထား)
+    console.error("SIA card not found / invalid. Keeping old market_info_html.");
+    console.error("Raw response start:", raw.slice(0, 300).replace(/\s+/g, " "));
+    process.exitCode = 1;
+    return;
+  }
+
+  await kvPut(MARKET_INFO_KEY, html, { expirationTtl: MARKET_INFO_TTL });
+  console.log(`market_info_html saved to KV (${html.length} chars, TTL ${MARKET_INFO_TTL}s).`);
+}
+
 // --- Master Execution ---
 async function main() {
+  if (MODE === "info") {
+    await updateMarketInfo();
+    return;
+  }
+
   if (MODE === "reset") {
     await reset2DData();
     return;
