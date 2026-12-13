@@ -265,7 +265,9 @@ async function fetch3DDataWithRetry() {
 
 // --- Market Info (SIA MARKET ANALYSIS card) ---
 const MARKET_INFO_KEY = "market_info_html";
-const MARKET_INFO_TTL = 4 * 24 * 60 * 60; // 4 ရက် (သောကြာ -> တနင်္လာ ကြားမှာ မပျက်အောင်)
+const MARKET_INFO_TTL = 7 * 24 * 60 * 60; // 7 ရက် (ရုံးပိတ်ရက်ရှည်မှာ card မကုန်အောင်)
+const MARKET_INFO_MAX_RETRIES = 3; // ပထမခေါ်ပြီးနောက် ထပ်ကြိုးစားမယ့် အကြိမ်
+const MARKET_INFO_RETRY_DELAY_MS = 10 * 1000; // ၁၀ စက္ကန့်ခြား
 
 function unescapeDeep(str) {
   let out = String(str);
@@ -326,25 +328,45 @@ function extractCardHtml(raw) {
   return html;
 }
 
+// Sheet ကို ခေါ်ပြီး card မှန်မှ KV ထဲ ရေး။ မအောင်မြင်ရင် ၁၀ စက္ကန့်ခြား ၃ ကြိမ်အထိ ထပ်ကြိုးစား
 async function updateMarketInfo() {
   if (!SHEET_DOGET_URL) throw new Error("Missing SHEET_DOGET_URL environment variable");
 
-  const res = await fetch(SHEET_DOGET_URL, { redirect: "follow", signal: AbortSignal.timeout(30000) });
-  if (!res.ok) throw new Error(`Sheet fetch failed: HTTP ${res.status}`);
+  const totalAttempts = MARKET_INFO_MAX_RETRIES + 1;
+  let lastRawStart = "";
 
-  const raw = await res.text();
-  const html = extractCardHtml(raw);
+  for (let attempt = 1; attempt <= totalAttempts; attempt++) {
+    try {
+      const res = await fetch(SHEET_DOGET_URL, { redirect: "follow", signal: AbortSignal.timeout(30000) });
+      if (!res.ok) throw new Error(`Sheet fetch failed: HTTP ${res.status}`);
 
-  if (!html) {
-    // card မမှန်ရင် KV ကို မထိ (အဟောင်းကို ဆက်ထား)
-    console.error("SIA card not found / invalid. Keeping old market_info_html.");
-    console.error("Raw response start:", raw.slice(0, 300).replace(/\s+/g, " "));
-    process.exitCode = 1;
-    return;
+      const raw = await res.text();
+      const html = extractCardHtml(raw);
+
+      if (html) {
+        await kvPut(MARKET_INFO_KEY, html, { expirationTtl: MARKET_INFO_TTL });
+        console.log(
+          `market_info_html saved to KV (${html.length} chars, TTL ${MARKET_INFO_TTL}s) on attempt ${attempt}/${totalAttempts}.`
+        );
+        return;
+      }
+
+      lastRawStart = raw.slice(0, 300).replace(/\s+/g, " ");
+      console.error(`Attempt ${attempt}/${totalAttempts}: SIA card not found / invalid.`);
+    } catch (e) {
+      console.error(`Attempt ${attempt}/${totalAttempts} error: ${e.message}`);
+    }
+
+    if (attempt < totalAttempts) {
+      console.log(`Retrying in ${MARKET_INFO_RETRY_DELAY_MS / 1000}s...`);
+      await new Promise((r) => setTimeout(r, MARKET_INFO_RETRY_DELAY_MS));
+    }
   }
 
-  await kvPut(MARKET_INFO_KEY, html, { expirationTtl: MARKET_INFO_TTL });
-  console.log(`market_info_html saved to KV (${html.length} chars, TTL ${MARKET_INFO_TTL}s).`);
+  // card မမှန်ရင် KV ကို မထိ (အဟောင်းကို ဆက်ထား)
+  console.error(`All ${totalAttempts} attempts failed. Keeping old market_info_html.`);
+  if (lastRawStart) console.error("Last raw response start:", lastRawStart);
+  process.exitCode = 1;
 }
 
 // --- Master Execution ---
