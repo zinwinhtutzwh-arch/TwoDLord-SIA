@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Execution mode (update or reset)"
+        description: "Execution mode (update, reset or info)"
         required: false
         default: "update"
 
@@ -28,5 +28,6 @@ jobs:
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
           CF_NAMESPACE_ID: ${{ secrets.CF_NAMESPACE_ID }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          SHEET_DOGET_URL: ${{ secrets.SHEET_DOGET_URL }}
           MODE: ${{ github.event.inputs.mode || 'update' }}
         run: node market-scraper.mjs
