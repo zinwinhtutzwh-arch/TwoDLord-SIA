@@ -213,7 +213,8 @@ const normTime = (s) =>
     .replace(/(\d)(AM|PM)$/, "$1 $2")
     .replace(/^0(\d:)/, "$1");
 
-const SETLIVE_TIME_RE = /^\d{1,2}:\d{2}\s*[AP]M$/i;
+// Setlive row မှာ ဒီ badge ပါမှ ယူမည် (စာလုံးအကြီးအသေး မခွဲ)
+const SETLIVE_BADGE_RE = /2D\s*Result/i;
 
 // twod ကို ဂဏန်း ၁-၂ လုံးဖြစ်မှ ၂ လုံးအဖြစ် pad လုပ် (အလွတ်ကို "00" မဖြစ်စေရန်)
 const toTwod = (s) => {
@@ -275,140 +276,63 @@ async function fetchFromThaiStock(ctx) {
 
 // 🥈 Setlive (Backup 1): setlive.myanmarnode.com/en/2d (HTML scraping)
 //
-// Layout အသစ် (card): row တစ်ခုချင်းစီက
-//   <div role="button">
-//     <span>04:30 PM</span>                       ← အချိန် ("HH:MM AM/PM" ပုံစံ)
-//     <span>SET: <strong>1,441.49</strong></span>
-//     <span>Value: <strong>41,474.32</strong></span>
-//     <span title="Published at">16:30:02</span>   ← ထုတ်ပြန်ချိန် (အချိန်ကိုက်ရန် မသုံးရ)
-//     <span>2D</span><strong>94</strong>
-//   </div>
-// အချိန်စာသားကို normalize ("04:30 PM" == "4:30 PM") လုပ်ပြီး ကိုက်မည်။
-function parseSetLiveCards($, headingText, diag) {
-  const want = normTime(headingText);
-  const timeSpans = $("span")
-    .toArray()
-    .filter((sp) => {
-      const $sp = $(sp);
-      if ($sp.children().length) return false; // အထဲမှာ element မရှိတဲ့ span (leaf) သာ
-      const t = $sp.text().trim();
-      return SETLIVE_TIME_RE.test(t) && normTime(t) === want;
-    });
+// ယူမယ့် row = table row (<tr>) တစ်ခုချင်းစီက
+//   <td> <span>16:30:00</span> <span>2D Result</span> </td>   ← အချိန် အတိအကျ + "2D Result" badge (နှစ်ခုလုံးပါမှ)
+//   <td>SET (နောက်ဆုံးဂဏန်းကို span နဲ့ highlight လုပ်ထားနိုင်)</td>
+//   <td>Value (အတူတူ)</td>
+//   <td><span>94</span></td>
+//
+// မယူရ:
+//   - "2D Result" badge မပါတဲ့ row (ဥပမာ အချိန် 16:30:02 ပါတဲ့ row)
+//   - "04:30 PM" ပုံစံ card layout (badge မပါ)
+// Row ရဲ့ outerHTML ထဲမှာ "2D Result" ပါမှ၊ ပထမ cell ရဲ့ အချိန် span က openTime နဲ့ အတိအကျ ကိုက်မှ ယူမည်။
+function parseSetLiveHtml(html, headingText, openTime, diag = {}) {
+  const $ = cheerio.load(html);
+  const rows = $("tr").toArray();
 
-  diag.candidates = timeSpans.length;
+  diag.candidates = 0; // အချိန် openTime အတိအကျ ကိုက်တဲ့ row အရေအတွက်
+  diag.resultRows = 0; // "2D Result" ပါတဲ့ row အရေအတွက် (အချိန်မရွေး)
 
-  for (const sp of timeSpans) {
-    // အနီးဆုံး ancestor ထဲက SET:/Value: + strong ≥ 3 ပါတဲ့ row container ကိုယူ
-    const row = $(sp)
-      .parents()
-      .toArray()
-      .find((p) => {
-        const $p = $(p);
-        const txt = $p.text();
-        return $p.find("strong").length >= 3 && /SET:/.test(txt) && /Value:/.test(txt);
-      });
-    if (!row) continue;
-    const $row = $(row);
+  for (const tr of rows) {
+    const $tr = $(tr);
+    const hasBadge = SETLIVE_BADGE_RE.test($.html(tr));
+    if (hasBadge) diag.resultRows++;
 
-    const strongAfter = (label) =>
-      $row
-        .find("span")
-        .filter((_, el) => $(el).text().trim().startsWith(label))
-        .first()
-        .find("strong")
-        .first()
-        .text();
+    const $tds = $tr.children("td");
+    if ($tds.length < 4) continue;
 
-    const set = cleanText(strongAfter("SET:"));
-    const val = cleanText(strongAfter("Value:"));
-
-    // 2D: "2D" label span နောက်က strong၊ မရရင် row ထဲက ဂဏန်း ၂ လုံး strong ရဲ့ နောက်ဆုံးတစ်ခု
-    let twodRaw = $row
-      .find("span")
-      .filter((_, el) => $(el).children().length === 0 && $(el).text().trim() === "2D")
-      .first()
-      .nextAll("strong")
-      .first()
-      .text();
-    if (!toTwod(twodRaw)) {
-      const twoDigit = $row
-        .find("strong")
-        .toArray()
-        .map((e) => $(e).text().trim())
-        .filter((x) => /^\d{2}$/.test(x));
-      twodRaw = twoDigit.length ? twoDigit[twoDigit.length - 1] : "";
-    }
-    const twod = toTwod(twodRaw);
-
-    const pubMatch = $row.find('[title="Published at"]').text().match(/\d{2}:\d{2}:\d{2}/);
-    const publishedAt = pubMatch ? pubMatch[0] : null;
-
-    if (set && val && twod) {
-      diag.mode = "cards";
-      return { set, val, twod, publishedAt };
-    }
-    diag.reason = `row found but incomplete (set="${set}" val="${val}" twod="${twodRaw}")`;
-  }
-  return null;
-}
-
-// Layout အဟောင်း (h2 heading + table row) - fallback အဖြစ် ထားရှိ
-function rowsAfterHeading($, $h2) {
-  let $node = $h2;
-  for (let depth = 0; depth < 4; depth++) {
-    const $siblings = $node.nextUntil("h2");
-    const $rows = $siblings.find("tr").add($siblings.filter("tr"));
-    if ($rows.length) return $rows;
-    $node = $node.parent();
-    if (!$node.length) break;
-  }
-  return $();
-}
-
-function parseSetLiveLegacy($, headingText, openTime, diag) {
-  const $h2 = $("h2")
-    .filter((_, el) => $(el).text().replace(/\s+/g, " ").includes(headingText))
-    .first();
-  if (!$h2.length) return null;
-
-  const $rows = rowsAfterHeading($, $h2);
-  let found = null;
-
-  $rows.each((_, tr) => {
-    const $tds = $(tr).find("td");
-    if ($tds.length < 4) return;
-
-    const $first = $tds.eq(0);
-    const timeMatches = $first
+    const timeMatches = $tds
+      .eq(0)
       .find("span")
       .toArray()
-      .some((sp) => $(sp).text().trim() === openTime);
-    const hasBadge = $first.text().includes("2D Result");
-    if (!timeMatches || !hasBadge) return;
+      .some((sp) => $(sp).children().length === 0 && $(sp).text().trim() === openTime);
+    if (!timeMatches) continue;
+
+    diag.candidates++;
+    if (!hasBadge) {
+      diag.reason = `row with time ${openTime} found but no "2D Result" marker`;
+      continue;
+    }
 
     const set = cleanText($tds.eq(1).text());
     const val = cleanText($tds.eq(2).text());
     const twod = toTwod($tds.eq(3).text());
+
     if (set && val && twod) {
-      found = { set, val, twod, publishedAt: null };
-      diag.mode = "legacy";
+      diag.mode = 'table row with "2D Result"';
+      return { set, val, twod };
     }
-    return false; // ပထမဆုံးတွေ့တာနဲ့ ရပ်မည်
-  });
+    diag.reason = `2D Result row found but incomplete (set="${set}" val="${val}" twod="${cleanText($tds.eq(3).text())}")`;
+  }
 
-  return found;
-}
-
-function parseSetLiveHtml(html, headingText, openTime, diag = {}) {
-  const $ = cheerio.load(html);
-  const viaCards = parseSetLiveCards($, headingText, diag);
-  if (viaCards) return viaCards;
-  const viaLegacy = parseSetLiveLegacy($, headingText, openTime, diag);
-  if (viaLegacy) return viaLegacy;
   if (!diag.reason) {
-    diag.reason = diag.candidates
-      ? "time span found but no row container with SET/Value/2D"
-      : `no row with time "${normTime(headingText)}" found`;
+    if (!diag.resultRows) {
+      diag.reason = 'no "2D Result" marker in html';
+    } else if (!diag.candidates) {
+      diag.reason = `"2D Result" row(s) found (${diag.resultRows}) but none with time ${openTime}`;
+    } else {
+      diag.reason = "matching row found but could not be read";
+    }
   }
   return null;
 }
@@ -426,13 +350,14 @@ async function fetchFromSetLive(ctx) {
 
   ctx.slAttempt = (ctx.slAttempt || 0) + 1;
   const t = ctx.elapsed ? (ctx.elapsed() / 1000).toFixed(1) : "?";
-  const want = normTime(ctx.headingText);
-  const timeInHtml = new RegExp("0?" + want.replace(/\s+/g, "\\s*"), "i").test(html);
+  const markerCount = (html.match(/2D\s*Result/gi) || []).length;
+  const timeInHtml = html.includes(ctx.openTime);
 
   if (!d) {
     console.log(
       `[SetLive] #${ctx.slAttempt} t=${t}s HTTP ${res.status}, html ${html.length} bytes, ` +
-      `"${want}" in raw html: ${timeInHtml}, candidates: ${diag.candidates || 0} → not parsed (${diag.reason})`
+      `"2D Result" in raw html: ${markerCount}, "${ctx.openTime}" in raw html: ${timeInHtml}, ` +
+      `rows with that time: ${diag.candidates || 0}, 2D Result rows: ${diag.resultRows || 0} → not parsed (${diag.reason})`
     );
     if (!ctx.slHtmlLogged) {
       ctx.slHtmlLogged = true;
@@ -442,8 +367,9 @@ async function fetchFromSetLive(ctx) {
   }
 
   console.log(
-    `[SetLive] #${ctx.slAttempt} t=${t}s HTTP ${res.status}, parsed via ${diag.mode}: ` +
-    `set=${d.set} val=${d.val} twod=${d.twod} publishedAt=${d.publishedAt || "n/a"}`
+    `[SetLive] #${ctx.slAttempt} t=${t}s HTTP ${res.status}, parsed via ${diag.mode} ` +
+    `(2D Result in raw html: ${markerCount}, rows with that time: ${diag.candidates}): ` +
+    `set=${d.set} val=${d.val} twod=${d.twod}`
   );
 
   // ဒီ page မှာ ရက်စွဲမပါလို့ မနေ့က data ကို ဒီနေ့ဟု မှားမယူအောင် စစ်မည်
