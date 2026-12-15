@@ -7,6 +7,11 @@ on:
         description: "Execution mode (update, reset or info)"
         required: false
         default: "update"
+        type: choice
+        options:
+          - update
+          - reset
+          - info
 
 jobs:
   scrape-and-save:
