@@ -1,6 +1,7 @@
 const { initializeApp, cert } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const axios = require("axios");
+const cheerio = require("cheerio");
 
 let serviceAccount;
 if (process.env.FIREBASE_SERVICE_ACCOUNT) {
@@ -14,6 +15,23 @@ initializeApp({
 });
 
 const db = getFirestore();
+
+// ⚙️ Live fetch settings
+const THAI_STOCK_URL = "https://api.thaistock2d.com/live";
+const SETLIVE_URL = "https://setlive.myanmarnode.com/en/2d";
+const POLL_INTERVAL_MS = 1000;          // Primary / Crazybossy polling အကြိမ်ကြား
+const MAX_WAIT_MS = 10 * 60 * 1000;     // အများဆုံး စောင့်မည့်အချိန် (၁၀ မိနစ်)
+const STRIP_COMMAS = false;             // true ဆိုရင် "1,441.49" ကို "1441.49" အဖြစ် သိမ်းမည်
+
+// 🥈 Setlive (Backup 1) အချိန်သတ်မှတ်ချက်များ
+const SETLIVE_WINDOW_MS = 15 * 1000;    // အဆင့် (က): ၁၅ စက္ကန့်အထိ စောင့်မည်
+const SETLIVE_RETRY_MS = 5 * 1000;      // အဆင့် (က): ၅ စက္ကန့်တစ်ခါ retry
+const SETLIVE_EXTRA_AT_MS = [22500, 30000]; // အဆင့် (ခ): ၁၅s ကျော်ပြီး primary/setlive နှစ်ခုလုံးမရရင် t=22.5s, t=30s မှာ ၂ ကြိမ်ပဲ
+
+// 🥉 Crazybossy (Backup 2) - နောက်ဆုံး fallback
+const CRAZY_START_MS = 30 * 1000;       // စတင်ပြီး ၃၀ စက္ကန့်ကျော်မှ စ poll မည်
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function isHolidayOrWeekend() {
   const now = new Date();
@@ -167,13 +185,319 @@ function getTargetDateTime(sectionName) {
   return new Date(targetString).getTime();
 }
 
-// 🚀 Noon နှင့် Evening Data များကို API မှ ယူ၍ Firebase သို့ သိမ်းမည့် Function (Exact dateStr & isReference Polling)
+// ─────────────────────────────────────────────────────────────
+// 🧩 Live data sources (primary → setlive → crazybossy)
+// ─────────────────────────────────────────────────────────────
+
+// Session တစ်ခုချင်းစီအတွက် source တစ်ခုချင်းစီက သုံးမယ့် တန်ဖိုးများ
+function getSessionConfig(sectionName) {
+  const name = sectionName.toLowerCase();
+  if (name.includes("12:01") || name.includes("noon")) {
+    return { headingText: "12:01 PM", openTime: "12:01:00", crazyTime: "12:01:00" };
+  }
+  if (name.includes("4:30") || name.includes("evening")) {
+    return { headingText: "4:30 PM", openTime: "16:30:00", crazyTime: "04:30:00" };
+  }
+  return { headingText: "12:01 PM", openTime: "12:01:00", crazyTime: "12:01:00" };
+}
+
+const cleanText = (s) => String(s ?? "").replace(/\s+/g, "");
+const numKey = (s) => cleanText(s).replace(/,/g, "");
+
+// 2D = SET ရဲ့ ဒသမနောက်ဆုံးလုံး + Value ရဲ့ ကိန်းပြည့်အပိုင်း နောက်ဆုံးလုံး
+// ဥပမာ SET 1,441.49 + Value 41,474.32 → "9" + "4" = "94"
+function calcTwod(set, val) {
+  const setDecimal = numKey(set).split(".")[1];
+  const valInteger = numKey(val).split(".")[0];
+  if (!setDecimal || !valInteger) return null;
+  const a = setDecimal.slice(-1);
+  const b = valInteger.slice(-1);
+  if (!/^\d$/.test(a) || !/^\d$/.test(b)) return null;
+  return a + b;
+}
+
+// ✅ Source တစ်ခုက ပေးတဲ့ data မှန်/မမှန် စစ်ခြင်း
+function validateResult(sourceName, d, crossCheck, warned) {
+  if (!d) return false;
+  if (!/^\d{2}$/.test(String(d.twod))) return false;
+  if (!numKey(d.set) || !numKey(d.val)) return false;
+
+  const expected = calcTwod(d.set, d.val);
+  if (expected !== d.twod) {
+    const key = `${sourceName}:${d.set}:${d.val}:${d.twod}`;
+    if (!warned.has(key)) {
+      warned.add(key);
+      console.warn(`[Validate] ${sourceName}: twod "${d.twod}" does not match SET/Value (expected "${expected}"). set=${d.set} val=${d.val}`);
+    }
+    return !crossCheck; // crossCheck ဖွင့်ထားရင် ပယ်မည်၊ မဖွင့်ရင် သတိပေးရုံသာ
+  }
+  return true;
+}
+
+// 🥇 Primary: api.thaistock2d.com/live
+function parseThaiStock(json, todayStr, openTime) {
+  const list = Array.isArray(json && json.result) ? json.result : [];
+  const item = list.find(
+    (r) => r && r.stock_date === todayStr && r.open_time === openTime
+  );
+  if (!item) return null;
+  return {
+    set: String(item.set ?? ""),
+    val: String(item.value ?? ""),
+    twod: String(item.twod ?? "").padStart(2, "0")
+  };
+}
+
+async function fetchFromThaiStock(ctx) {
+  const res = await axios.get(THAI_STOCK_URL, {
+    timeout: 5000,
+    headers: { "Cache-Control": "no-cache" }
+  });
+  return parseThaiStock(res.data, ctx.todayStr, ctx.openTime);
+}
+
+// 🥈 Setlive (Backup 1): setlive.myanmarnode.com/en/2d (HTML scraping)
+// h2 heading (ဥပမာ "SET Round 2 (12:01 PM)" / "SET Final (4:30 PM)") အောက်က row တွေထဲမှာ
+// အချိန်တူပြီး "2D Result" badge ပါတဲ့ row ကိုယူမည်
+function rowsAfterHeading($, $h2) {
+  let $node = $h2;
+  for (let depth = 0; depth < 4; depth++) {
+    const $siblings = $node.nextUntil("h2");
+    const $rows = $siblings.find("tr").add($siblings.filter("tr"));
+    if ($rows.length) return $rows;
+    $node = $node.parent();
+    if (!$node.length) break;
+  }
+  return $();
+}
+
+function parseSetLiveHtml(html, headingText, openTime) {
+  const $ = cheerio.load(html);
+
+  const $h2 = $("h2")
+    .filter((_, el) => $(el).text().replace(/\s+/g, " ").includes(headingText))
+    .first();
+  if (!$h2.length) return null;
+
+  const $rows = rowsAfterHeading($, $h2);
+  let found = null;
+
+  $rows.each((_, tr) => {
+    const $tds = $(tr).find("td");
+    if ($tds.length < 4) return;
+
+    const $first = $tds.eq(0);
+    const timeMatches = $first
+      .find("span")
+      .toArray()
+      .some((sp) => $(sp).text().trim() === openTime);
+    const hasBadge = $first.text().includes("2D Result");
+    if (!timeMatches || !hasBadge) return;
+
+    found = {
+      set: cleanText($tds.eq(1).text()),
+      val: cleanText($tds.eq(2).text()),
+      twod: cleanText($tds.eq(3).text()).padStart(2, "0")
+    };
+    return false; // ပထမဆုံးတွေ့တာနဲ့ ရပ်မည်
+  });
+
+  return found;
+}
+
+async function fetchFromSetLive(ctx) {
+  const res = await axios.get(SETLIVE_URL, {
+    timeout: 5000,
+    responseType: "text",
+    headers: { "User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache" }
+  });
+  const d = parseSetLiveHtml(res.data, ctx.headingText, ctx.openTime);
+  if (!d) return null;
+
+  // ဒီ page မှာ ရက်စွဲမပါလို့ မနေ့က data ကို ဒီနေ့ဟု မှားမယူအောင် စစ်မည်
+  if (ctx.prev && numKey(ctx.prev.set) === numKey(d.set) && numKey(ctx.prev.val) === numKey(d.val)) {
+    if (!ctx.staleLogged) {
+      ctx.staleLogged = true;
+      console.log("[SetLive] Result is identical to the previous business day. Treating as stale.");
+    }
+    return null;
+  }
+  return d;
+}
+
+// 🥉 Crazybossy (Backup 2): မူလ API - dateStr + isReference
+async function fetchFromCrazyBossy(ctx) {
+  const res = await axios.get(ctx.crazyUrl, { timeout: 5000 });
+  const resData = res && res.data;
+  if (!resData) return null;
+  const dataArray = Array.isArray(resData) ? resData : [resData];
+
+  const exactMatch = dataArray.find(
+    (item) =>
+      item &&
+      item.dateStr &&
+      item.dateStr.trim() === ctx.crazyDateStr &&
+      item.isReference === true
+  );
+  if (!exactMatch) return null;
+
+  const rawTwod = exactMatch.result ?? exactMatch.twod ?? exactMatch.number ?? "";
+  return {
+    set: String(exactMatch.set || ""),
+    val: String(exactMatch.value || exactMatch.val || ""),
+    twod: rawTwod !== "" ? String(rawTwod).padStart(2, "0") : ""
+  };
+}
+
+// ✅ Source များကို အစီအစဉ်အတိုင်း စစ်မည်
+//
+// Flow (t = polling စတင်ချိန်):
+//  - Primary: စတင်ချိန်ကစပြီး ၁ စက္ကန့်တစ်ခါ poll (data ရတာနဲ့ ရပ်)
+//  - Setlive အဆင့် (က): primary ရရ မရရ ချက်ချင်းစစ်၊ ၅ စက္ကန့်တစ်ခါ retry၊ ၁၅ စက္ကန့်အထိ
+//      (primary ရပြီးသားဆိုရင် primary ရတဲ့အချိန်ကနေ ၁၅ စက္ကန့်၊ မရသေးရင် t=15s အထိ)
+//      * setlive ရရင် primary နဲ့ တိုက်၊ တူရင် primary ယူ၊ မတူရင် setlive ကို အတည်ယူ
+//      * primary မရသေးဘဲ setlive ပဲ ရရင် setlive ယူ
+//      * ၁၅ စက္ကန့်ပြည့်လို့ setlive မရဘဲ primary ရှိရင် primary ကိုပဲ ယူ
+//  - Setlive အဆင့် (ခ): ၁၅s ကျော်တဲ့အထိ primary ရော setlive ပါ မရသေးရင် t=22.5s, t=30s မှာ ၂ ကြိမ်ပဲ
+//  - Crazybossy: အထက်ပါအားလုံးမရရင် t=30s ကျော်မှ စ poll
+async function fetchBestResult(ctx) {
+  const startedAt = Date.now();
+  const elapsed = () => Date.now() - startedAt;
+  const warned = new Set();
+  const state = { done: false, primary: null, primaryAt: null };
+
+  const finish = (r) => {
+    state.done = true;
+    return r;
+  };
+
+  // 🥇 Primary ကို နောက်ကွယ်မှာ ဆက်တိုက် poll
+  (async () => {
+    while (!state.done && elapsed() < MAX_WAIT_MS) {
+      try {
+        const d = await fetchFromThaiStock(ctx);
+        if (!state.done && d && validateResult("primary", d, true, warned)) {
+          state.primary = { ...d, source: "primary" };
+          state.primaryAt = Date.now();
+          console.log(`[Primary] Data received at t=${(elapsed() / 1000).toFixed(1)}s:`, d);
+          return;
+        }
+      } catch (err) {
+        console.error("[Polling Error] primary:", err.message);
+      }
+      await sleep(POLL_INTERVAL_MS);
+    }
+  })();
+
+  // 🥈 Setlive scrape တစ်ကြိမ်
+  const trySetlive = async () => {
+    try {
+      const d = await fetchFromSetLive(ctx);
+      if (d && validateResult("setlive", d, true, warned)) {
+        return { ...d, source: "setlive" };
+      }
+    } catch (err) {
+      console.error("[Polling Error] setlive:", err.message);
+    }
+    return null;
+  };
+
+  // Setlive data ကို primary နဲ့ တိုက်ပြီး ဆုံးဖြတ်
+  const decideWithSetlive = (sl) => {
+    if (!state.primary) {
+      console.log("[Decide] Primary not available yet. Using setlive data.");
+      return sl;
+    }
+    if (state.primary.twod === sl.twod) {
+      console.log(`[Decide] Primary and setlive match (${sl.twod}). Using primary.`);
+      return state.primary;
+    }
+    console.warn(`[Decide] Mismatch! primary=${state.primary.twod} setlive=${sl.twod}. Setlive is treated as authoritative.`);
+    return sl;
+  };
+
+  // primary ရလာတာ သို့မဟုတ် သတ်မှတ်ချိန်ရောက်တာကို စောင့်
+  const waitUntil = async (ms) => {
+    while (!state.primary && elapsed() < ms) {
+      await sleep(250);
+    }
+  };
+
+  // ── အဆင့် (က): setlive ကို ၅ စက္ကန့်တစ်ခါ retry၊ ၁၅ စက္ကန့်အထိ ──
+  while (true) {
+    const sl = await trySetlive();
+    if (sl) return finish(decideWithSetlive(sl));
+
+    const deadline = state.primaryAt
+      ? state.primaryAt + SETLIVE_WINDOW_MS
+      : startedAt + SETLIVE_WINDOW_MS;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(SETLIVE_RETRY_MS, remaining));
+  }
+
+  // Primary ရပြီးသား၊ setlive ၁၅ စက္ကန့်အတွင်း မရဘူး → primary ကိုပဲ ယူ
+  if (state.primary) {
+    console.log("[Decide] Setlive not available within window. Using primary.");
+    return finish(state.primary);
+  }
+
+  // ── အဆင့် (ခ): primary ရော setlive ပါ မရသေး → t=22.5s, t=30s မှာ setlive ၂ ကြိမ်ပဲ ──
+  for (const atMs of SETLIVE_EXTRA_AT_MS) {
+    await waitUntil(atMs);
+    if (state.primary) {
+      console.log("[Decide] Primary arrived during setlive retry phase. Using primary.");
+      return finish(state.primary);
+    }
+    console.log(`[SetLive] Extra attempt at t=${(elapsed() / 1000).toFixed(1)}s.`);
+    const sl = await trySetlive();
+    if (sl) return finish(decideWithSetlive(sl));
+  }
+
+  // ── Crazybossy (Backup 2): နောက်ဆုံး fallback ──
+  await waitUntil(CRAZY_START_MS);
+  if (state.primary) return finish(state.primary);
+
+  console.log("[Fallback] Starting crazybossy polling.");
+  while (!state.done && elapsed() < MAX_WAIT_MS) {
+    if (state.primary) return finish(state.primary);
+    try {
+      const d = await fetchFromCrazyBossy(ctx);
+      if (d && validateResult("crazybossy", d, false, warned)) {
+        return finish({ ...d, source: "crazybossy" });
+      }
+    } catch (err) {
+      console.error("[Polling Error] crazybossy:", err.message);
+    }
+    await sleep(POLL_INTERVAL_MS);
+  }
+
+  return finish(null);
+}
+
+// မနေ့ (နောက်ဆုံးဖွင့်ရက်) ရဲ့ section data ကို Firebase history မှ ယူခြင်း (stale စစ်ရန်)
+async function getPreviousSectionData(sectionKey) {
+  try {
+    const lastDay = await getLastBusinessDay();
+    const snap = await db.collection("history").doc(lastDay).get();
+    if (!snap.exists) return null;
+    return snap.data()[sectionKey] || null;
+  } catch (err) {
+    console.error("Error reading previous section data:", err.message);
+    return null;
+  }
+}
+
+// 🚀 Noon နှင့် Evening Data များကို source ၃ ခုမှ ယူ၍ Firebase သို့ သိမ်းမည့် Function
+// return: true = အောင်မြင်, false = data မရ/သိမ်းမရ
 async function fetchAndSaveLive(apiUrl, sectionKey, sectionName) {
   console.log(`Checking holiday/weekend status for live fetch task (${sectionName})...`);
   if (await isHolidayOrWeekend()) {
     console.log("Today is a weekend or holiday. Skipping live fetch task.");
-    return;
+    return true;
   }
+
+  const prev = await getPreviousSectionData(sectionKey);
 
   const targetTimeMs = getTargetDateTime(sectionName);
   const nowMs = Date.now();
@@ -184,79 +508,57 @@ async function fetchAndSaveLive(apiUrl, sectionKey, sectionName) {
   // 🕒 သတ်မှတ်ချိန် မရောက်သေးရင် API လုံးဝမခေါ်ဘဲ ငြိမ်စောင့်မည်
   if (delayMs > 0) {
     console.log(`[Silent Wait] Script started early. Waiting for ${(delayMs / 1000).toFixed(1)} seconds until exact target time...`);
-    await new Promise((resolve) => setTimeout(resolve, delayMs));
+    await sleep(delayMs);
   } else {
     console.log(`[Warning] Target time already passed or reached by ${(Math.abs(delayMs) / 1000).toFixed(1)}s. Executing immediately.`);
   }
 
   // 📅 ဒီနေ့ရက်စွဲကို Asia/Yangon အချိန်ဇုန်အရ ယူခြင်း (ဥပမာ - "2026-11-13")
-  const now = new Date();
-  const todayStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Yangon' });
+  const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Yangon' });
+  const cfg = getSessionConfig(sectionName);
 
-  // 🎯 လိုချင်တဲ့ dateStr အတိအကျ ပုံစံကို တည်ဆောက်ခြင်း
-  let targetTimeString = "12:01:00";
-  if (sectionName.toLowerCase().includes("12:01") || sectionName.toLowerCase().includes("noon")) {
-    targetTimeString = "12:01:00";
-  } else if (sectionName.toLowerCase().includes("4:30") || sectionName.toLowerCase().includes("evening")) {
-    targetTimeString = "04:30:00";
-  }
-  const exactTargetDateStr = `${todayStr} ${targetTimeString}`;
-  console.log(`[Polling Started] Waiting for exact dateStr: "${exactTargetDateStr}" with isReference: true...`);
+  const ctx = {
+    todayStr,
+    sectionKey,
+    headingText: cfg.headingText,
+    openTime: cfg.openTime,
+    crazyUrl: apiUrl,
+    crazyDateStr: `${todayStr} ${cfg.crazyTime}`,
+    prev,
+    staleLogged: false
+  };
 
-  let finalData = null;
+  console.log(`[Polling Started] ${sectionName}: primary (open_time ${ctx.openTime}) + setlive scrape (5s retry up to 15s), crazybossy after ${CRAZY_START_MS / 1000}s. Max wait ${MAX_WAIT_MS / 60000} min.`);
 
-  // 🔄 dateStr ကွက်တိ တူညီပြီး isReference: true ဖြစ်တဲ့ item ကို ရတဲ့အထိ ၁ စက္ကန့်တစ်ကြိမ် Polling လုပ်မည်
-  while (true) {
-    try {
-      const response = await axios.get(apiUrl, { timeout: 5000 });
-      if (response && response.data) {
-        const resData = response.data;
-        const dataArray = Array.isArray(resData) ? resData : [resData];
+  const result = await fetchBestResult(ctx);
 
-        // dateStr တူပြီး isReference: true ဖြစ်သော item ကို ရှာဖွေခြင်း
-        const exactMatch = dataArray.find(item => {
-          return item && 
-                 item.dateStr && 
-                 item.dateStr.trim() === exactTargetDateStr && 
-                 item.isReference === true;
-        });
-
-        if (exactMatch) {
-          finalData = exactMatch;
-          console.log(`[Found] Successfully got exact match with isReference: true for ${exactTargetDateStr}:`, finalData);
-          break; // တွေ့ပြီဆိုပါက loop မှ ချက်ချင်း ထွက်မည်
-        }
-      }
-    } catch (err) {
-      console.error(`[Polling Error] Error fetching API, retrying in 1s:`, err.message);
-    }
-
-    // မတွေ့သေးပါက ၁ စက္ကန့် စောင့်ပြီးမှ API ကို ထပ်ခေါ်မည်
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+  if (!result) {
+    console.error(`[FAILED] No valid data for ${sectionName} from any source within ${MAX_WAIT_MS / 60000} minutes. Skipping Firebase save and Worker trigger.`);
+    return false;
   }
 
-  if (finalData) {
-    const rawTwod = finalData.result ?? finalData.twod ?? finalData.number ?? "";
-    const formattedTwod = rawTwod !== "" ? String(rawTwod).padStart(2, "0") : "";
+  console.log(`[Found] ${sectionName} data received from ${result.source}:`, result);
 
-    const formattedData = {
-      section: sectionName,
-      set: String(finalData.set || ""),
-      val: String(finalData.value || finalData.val || ""),
-      twod: formattedTwod
-    };
+  const fmt = (s) => (STRIP_COMMAS ? numKey(s) : cleanText(s));
+  const formattedData = {
+    section: sectionName,
+    set: fmt(result.set),
+    val: fmt(result.val),
+    twod: String(result.twod).padStart(2, "0"),
+    source: result.source
+  };
 
-    try {
-      const latestRef = db.collection("latest").doc("current");
-      await latestRef.set({
-        [sectionKey]: formattedData,
-        updatedAt: FieldValue.serverTimestamp()
-      }, { merge: true });
+  try {
+    const latestRef = db.collection("latest").doc("current");
+    await latestRef.set({
+      [sectionKey]: formattedData,
+      updatedAt: FieldValue.serverTimestamp()
+    }, { merge: true });
 
-      console.log(`[Firebase Updated] Successfully saved exact live data for ${sectionName}.`);
-    } catch (dbErr) {
-      console.error("Error saving data to Firebase:", dbErr.message);
-    }
+    console.log(`[Firebase Updated] Successfully saved live data for ${sectionName} (source: ${result.source}).`);
+  } catch (dbErr) {
+    console.error("Error saving data to Firebase:", dbErr.message);
+    return false;
   }
 
   console.log(`[Triggering Worker] Waking up Cloudflare Worker for ${sectionName}...`);
@@ -280,24 +582,31 @@ async function fetchAndSaveLive(apiUrl, sectionKey, sectionName) {
   }
 
   console.log(`Live session completed for ${sectionName}.`);
+  return true;
 }
 
 async function main() {
   const task = process.argv[2];
   console.log("Received task argument:", task);
 
+  let ok = true;
+
   if (task === "morning" || task === "archive") {
     await morningArchiveTask();
   } else if (task === "noon") {
-    await fetchAndSaveLive("https://signalr.crazybossy.com/api/info/Get2dlog_Bysection?section=12:01%20PM", "noon_data", "12:01 PM");
+    ok = await fetchAndSaveLive("https://signalr.crazybossy.com/api/info/Get2dlog_Bysection?section=12:01%20PM", "noon_data", "12:01 PM");
   } else if (task === "evening") {
-    await fetchAndSaveLive("https://signalr.crazybossy.com/api/info/Get2dlog_Bysection?section=04:30%20PM", "evening_data", "4:30 PM");
+    ok = await fetchAndSaveLive("https://signalr.crazybossy.com/api/info/Get2dlog_Bysection?section=04:30%20PM", "evening_data", "4:30 PM");
   } else {
     console.log("Please specify a valid task: archive, morning, noon, or evening");
   }
 
   console.log("Task execution finished.");
-  process.exit(0);
+  process.exit(ok === false ? 1 : 0);
 }
 
-main();
+if (require.main === module) {
+  main();
+}
+
+module.exports = { calcTwod, validateResult, parseThaiStock, parseSetLiveHtml, getSessionConfig };
