@@ -204,6 +204,23 @@ function getSessionConfig(sectionName) {
 const cleanText = (s) => String(s ?? "").replace(/\s+/g, "");
 const numKey = (s) => cleanText(s).replace(/,/g, "");
 
+// "04:30 PM" / "4:30 PM" / "4:30pm" → "4:30 PM" (ရှေ့ ၀ ဖြတ်၊ စာလုံးကြီး၊ space တစ်ခုတည်း)
+const normTime = (s) =>
+  String(s ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toUpperCase()
+    .replace(/(\d)(AM|PM)$/, "$1 $2")
+    .replace(/^0(\d:)/, "$1");
+
+const SETLIVE_TIME_RE = /^\d{1,2}:\d{2}\s*[AP]M$/i;
+
+// twod ကို ဂဏန်း ၁-၂ လုံးဖြစ်မှ ၂ လုံးအဖြစ် pad လုပ် (အလွတ်ကို "00" မဖြစ်စေရန်)
+const toTwod = (s) => {
+  const t = cleanText(s);
+  return /^\d{1,2}$/.test(t) ? t.padStart(2, "0") : "";
+};
+
 // 2D = SET ရဲ့ ဒသမနောက်ဆုံးလုံး + Value ရဲ့ ကိန်းပြည့်အပိုင်း နောက်ဆုံးလုံး
 // ဥပမာ SET 1,441.49 + Value 41,474.32 → "9" + "4" = "94"
 function calcTwod(set, val) {
@@ -257,8 +274,85 @@ async function fetchFromThaiStock(ctx) {
 }
 
 // 🥈 Setlive (Backup 1): setlive.myanmarnode.com/en/2d (HTML scraping)
-// h2 heading (ဥပမာ "SET Round 2 (12:01 PM)" / "SET Final (4:30 PM)") အောက်က row တွေထဲမှာ
-// အချိန်တူပြီး "2D Result" badge ပါတဲ့ row ကိုယူမည်
+//
+// Layout အသစ် (card): row တစ်ခုချင်းစီက
+//   <div role="button">
+//     <span>04:30 PM</span>                       ← အချိန် ("HH:MM AM/PM" ပုံစံ)
+//     <span>SET: <strong>1,441.49</strong></span>
+//     <span>Value: <strong>41,474.32</strong></span>
+//     <span title="Published at">16:30:02</span>   ← ထုတ်ပြန်ချိန် (အချိန်ကိုက်ရန် မသုံးရ)
+//     <span>2D</span><strong>94</strong>
+//   </div>
+// အချိန်စာသားကို normalize ("04:30 PM" == "4:30 PM") လုပ်ပြီး ကိုက်မည်။
+function parseSetLiveCards($, headingText, diag) {
+  const want = normTime(headingText);
+  const timeSpans = $("span")
+    .toArray()
+    .filter((sp) => {
+      const $sp = $(sp);
+      if ($sp.children().length) return false; // အထဲမှာ element မရှိတဲ့ span (leaf) သာ
+      const t = $sp.text().trim();
+      return SETLIVE_TIME_RE.test(t) && normTime(t) === want;
+    });
+
+  diag.candidates = timeSpans.length;
+
+  for (const sp of timeSpans) {
+    // အနီးဆုံး ancestor ထဲက SET:/Value: + strong ≥ 3 ပါတဲ့ row container ကိုယူ
+    const row = $(sp)
+      .parents()
+      .toArray()
+      .find((p) => {
+        const $p = $(p);
+        const txt = $p.text();
+        return $p.find("strong").length >= 3 && /SET:/.test(txt) && /Value:/.test(txt);
+      });
+    if (!row) continue;
+    const $row = $(row);
+
+    const strongAfter = (label) =>
+      $row
+        .find("span")
+        .filter((_, el) => $(el).text().trim().startsWith(label))
+        .first()
+        .find("strong")
+        .first()
+        .text();
+
+    const set = cleanText(strongAfter("SET:"));
+    const val = cleanText(strongAfter("Value:"));
+
+    // 2D: "2D" label span နောက်က strong၊ မရရင် row ထဲက ဂဏန်း ၂ လုံး strong ရဲ့ နောက်ဆုံးတစ်ခု
+    let twodRaw = $row
+      .find("span")
+      .filter((_, el) => $(el).children().length === 0 && $(el).text().trim() === "2D")
+      .first()
+      .nextAll("strong")
+      .first()
+      .text();
+    if (!toTwod(twodRaw)) {
+      const twoDigit = $row
+        .find("strong")
+        .toArray()
+        .map((e) => $(e).text().trim())
+        .filter((x) => /^\d{2}$/.test(x));
+      twodRaw = twoDigit.length ? twoDigit[twoDigit.length - 1] : "";
+    }
+    const twod = toTwod(twodRaw);
+
+    const pubMatch = $row.find('[title="Published at"]').text().match(/\d{2}:\d{2}:\d{2}/);
+    const publishedAt = pubMatch ? pubMatch[0] : null;
+
+    if (set && val && twod) {
+      diag.mode = "cards";
+      return { set, val, twod, publishedAt };
+    }
+    diag.reason = `row found but incomplete (set="${set}" val="${val}" twod="${twodRaw}")`;
+  }
+  return null;
+}
+
+// Layout အဟောင်း (h2 heading + table row) - fallback အဖြစ် ထားရှိ
 function rowsAfterHeading($, $h2) {
   let $node = $h2;
   for (let depth = 0; depth < 4; depth++) {
@@ -271,9 +365,7 @@ function rowsAfterHeading($, $h2) {
   return $();
 }
 
-function parseSetLiveHtml(html, headingText, openTime) {
-  const $ = cheerio.load(html);
-
+function parseSetLiveLegacy($, headingText, openTime, diag) {
   const $h2 = $("h2")
     .filter((_, el) => $(el).text().replace(/\s+/g, " ").includes(headingText))
     .first();
@@ -294,15 +386,31 @@ function parseSetLiveHtml(html, headingText, openTime) {
     const hasBadge = $first.text().includes("2D Result");
     if (!timeMatches || !hasBadge) return;
 
-    found = {
-      set: cleanText($tds.eq(1).text()),
-      val: cleanText($tds.eq(2).text()),
-      twod: cleanText($tds.eq(3).text()).padStart(2, "0")
-    };
+    const set = cleanText($tds.eq(1).text());
+    const val = cleanText($tds.eq(2).text());
+    const twod = toTwod($tds.eq(3).text());
+    if (set && val && twod) {
+      found = { set, val, twod, publishedAt: null };
+      diag.mode = "legacy";
+    }
     return false; // ပထမဆုံးတွေ့တာနဲ့ ရပ်မည်
   });
 
   return found;
+}
+
+function parseSetLiveHtml(html, headingText, openTime, diag = {}) {
+  const $ = cheerio.load(html);
+  const viaCards = parseSetLiveCards($, headingText, diag);
+  if (viaCards) return viaCards;
+  const viaLegacy = parseSetLiveLegacy($, headingText, openTime, diag);
+  if (viaLegacy) return viaLegacy;
+  if (!diag.reason) {
+    diag.reason = diag.candidates
+      ? "time span found but no row container with SET/Value/2D"
+      : `no row with time "${normTime(headingText)}" found`;
+  }
+  return null;
 }
 
 async function fetchFromSetLive(ctx) {
@@ -311,8 +419,32 @@ async function fetchFromSetLive(ctx) {
     responseType: "text",
     headers: { "User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache" }
   });
-  const d = parseSetLiveHtml(res.data, ctx.headingText, ctx.openTime);
-  if (!d) return null;
+
+  const html = typeof res.data === "string" ? res.data : String(res.data ?? "");
+  const diag = {};
+  const d = parseSetLiveHtml(html, ctx.headingText, ctx.openTime, diag);
+
+  ctx.slAttempt = (ctx.slAttempt || 0) + 1;
+  const t = ctx.elapsed ? (ctx.elapsed() / 1000).toFixed(1) : "?";
+  const want = normTime(ctx.headingText);
+  const timeInHtml = new RegExp("0?" + want.replace(/\s+/g, "\\s*"), "i").test(html);
+
+  if (!d) {
+    console.log(
+      `[SetLive] #${ctx.slAttempt} t=${t}s HTTP ${res.status}, html ${html.length} bytes, ` +
+      `"${want}" in raw html: ${timeInHtml}, candidates: ${diag.candidates || 0} → not parsed (${diag.reason})`
+    );
+    if (!ctx.slHtmlLogged) {
+      ctx.slHtmlLogged = true;
+      console.log("[SetLive] HTML head (debug):", html.slice(0, 400).replace(/\s+/g, " "));
+    }
+    return null;
+  }
+
+  console.log(
+    `[SetLive] #${ctx.slAttempt} t=${t}s HTTP ${res.status}, parsed via ${diag.mode}: ` +
+    `set=${d.set} val=${d.val} twod=${d.twod} publishedAt=${d.publishedAt || "n/a"}`
+  );
 
   // ဒီ page မှာ ရက်စွဲမပါလို့ မနေ့က data ကို ဒီနေ့ဟု မှားမယူအောင် စစ်မည်
   if (ctx.prev && numKey(ctx.prev.set) === numKey(d.set) && numKey(ctx.prev.val) === numKey(d.val)) {
@@ -363,8 +495,10 @@ async function fetchFromCrazyBossy(ctx) {
 async function fetchBestResult(ctx) {
   const startedAt = Date.now();
   const elapsed = () => Date.now() - startedAt;
+  ctx.elapsed = elapsed; // setlive log တွေမှာ t=... ပြရန်
   const warned = new Set();
   const state = { done: false, primary: null, primaryAt: null };
+  const tStr = () => `t=${(elapsed() / 1000).toFixed(1)}s`;
 
   const finish = (r) => {
     state.done = true;
@@ -379,7 +513,7 @@ async function fetchBestResult(ctx) {
         if (!state.done && d && validateResult("primary", d, true, warned)) {
           state.primary = { ...d, source: "primary" };
           state.primaryAt = Date.now();
-          console.log(`[Primary] Data received at t=${(elapsed() / 1000).toFixed(1)}s:`, d);
+          console.log(`[Primary] Data received at ${tStr()}:`, d);
           return;
         }
       } catch (err) {
@@ -393,8 +527,11 @@ async function fetchBestResult(ctx) {
   const trySetlive = async () => {
     try {
       const d = await fetchFromSetLive(ctx);
-      if (d && validateResult("setlive", d, true, warned)) {
-        return { ...d, source: "setlive" };
+      if (d) {
+        if (validateResult("setlive", d, true, warned)) {
+          return { ...d, source: "setlive" };
+        }
+        console.log(`[SetLive] Parsed row rejected by validation: set=${d.set} val=${d.val} twod=${d.twod}`);
       }
     } catch (err) {
       console.error("[Polling Error] setlive:", err.message);
@@ -405,14 +542,14 @@ async function fetchBestResult(ctx) {
   // Setlive data ကို primary နဲ့ တိုက်ပြီး ဆုံးဖြတ်
   const decideWithSetlive = (sl) => {
     if (!state.primary) {
-      console.log("[Decide] Primary not available yet. Using setlive data.");
+      console.log(`[Decide] ${tStr()} Primary not available yet. Using setlive data.`);
       return sl;
     }
     if (state.primary.twod === sl.twod) {
-      console.log(`[Decide] Primary and setlive match (${sl.twod}). Using primary.`);
+      console.log(`[Decide] ${tStr()} Primary and setlive match (${sl.twod}). Using primary.`);
       return state.primary;
     }
-    console.warn(`[Decide] Mismatch! primary=${state.primary.twod} setlive=${sl.twod}. Setlive is treated as authoritative.`);
+    console.warn(`[Decide] ${tStr()} Mismatch! primary=${state.primary.twod} setlive=${sl.twod}. Setlive is treated as authoritative.`);
     return sl;
   };
 
@@ -438,7 +575,7 @@ async function fetchBestResult(ctx) {
 
   // Primary ရပြီးသား၊ setlive ၁၅ စက္ကန့်အတွင်း မရဘူး → primary ကိုပဲ ယူ
   if (state.primary) {
-    console.log("[Decide] Setlive not available within window. Using primary.");
+    console.log(`[Decide] ${tStr()} Setlive not available within window. Using primary.`);
     return finish(state.primary);
   }
 
@@ -446,10 +583,10 @@ async function fetchBestResult(ctx) {
   for (const atMs of SETLIVE_EXTRA_AT_MS) {
     await waitUntil(atMs);
     if (state.primary) {
-      console.log("[Decide] Primary arrived during setlive retry phase. Using primary.");
+      console.log(`[Decide] ${tStr()} Primary arrived during setlive retry phase. Using primary.`);
       return finish(state.primary);
     }
-    console.log(`[SetLive] Extra attempt at t=${(elapsed() / 1000).toFixed(1)}s.`);
+    console.log(`[SetLive] Extra attempt at ${tStr()}.`);
     const sl = await trySetlive();
     if (sl) return finish(decideWithSetlive(sl));
   }
@@ -458,7 +595,7 @@ async function fetchBestResult(ctx) {
   await waitUntil(CRAZY_START_MS);
   if (state.primary) return finish(state.primary);
 
-  console.log("[Fallback] Starting crazybossy polling.");
+  console.log(`[Fallback] ${tStr()} Starting crazybossy polling.`);
   while (!state.done && elapsed() < MAX_WAIT_MS) {
     if (state.primary) return finish(state.primary);
     try {
@@ -609,4 +746,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { calcTwod, validateResult, parseThaiStock, parseSetLiveHtml, getSessionConfig };
+module.exports = { calcTwod, validateResult, parseThaiStock, parseSetLiveHtml, getSessionConfig, normTime };
