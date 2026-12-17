@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Execution mode (update, reset or info)"
+        description: "Execution mode (update, reset, 3d or info)"
         required: false
         default: "update"
         type: choice
         options:
           - update
           - reset
+          - 3d
           - info
 
 jobs:
