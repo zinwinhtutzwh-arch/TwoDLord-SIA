@@ -3,7 +3,7 @@ import * as cheerio from "cheerio";
 const CF_ACCOUNT_ID = process.env.CF_ACCOUNT_ID;
 const CF_NAMESPACE_ID = process.env.CF_NAMESPACE_ID;
 const CF_API_TOKEN = process.env.CF_API_TOKEN;
-const MODE = process.env.MODE || "update"; // "reset", "update" or "info"
+const MODE = process.env.MODE || "update"; // "reset", "update", "3d" or "info"
 const SHEET_DOGET_URL = process.env.SHEET_DOGET_URL || "";
 
 const KV_BASE_URL = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${CF_NAMESPACE_ID}/values`;
@@ -168,8 +168,9 @@ async function fetchCurrencyData() {
   }
 }
 
-// --- 4. Fetch 3D Data with Retry (span ရက်စွဲနဲ့ next_new_day တိုက်စစ် + ၅ မိနစ်ခြား ၇ ခါ) ---
-async function fetch3DDataWithRetry() {
+// --- 4. 3D Check (MODE=3d) — တစ်ကြိမ်ပဲ စစ်၊ စောင့်ခြင်း (sleep) မရှိ ---
+// cron-job.org က 3:00 / 3:15 / 3:30 / 3:45 PM (မြန်မာစံတော်ချိန်) မှာ ခေါ်မယ်
+async function update3DOnce() {
   const todayStr = getMyanmarDate();
   const nextDrawDate = await kvGet("NEXT_3D_DRAW_DATE");
   const existingRaw = await kvGet("ALL_MARKET_DATA");
@@ -178,89 +179,83 @@ async function fetch3DDataWithRetry() {
   const expectedDrawRaw = existingData.three_d?.next_new_day || nextDrawDate || null;
   const expectedDrawISO = expectedDrawRaw ? parseDrawDateToISO(expectedDrawRaw) : null;
 
+  // ထွက်ရမယ့်ရက် မဟုတ်ရင် (သို့) ဒီနေ့ရလဒ် သိမ်းပြီးသားဆိုရင် ချက်ချင်း ထွက်
   if (expectedDrawISO && expectedDrawISO !== todayStr) {
     console.log(`Skipping 3D: Today (${todayStr}) is not draw day (${expectedDrawISO}).`);
-    return null;
+    return;
   }
 
-  const maxAttempts = 7;
-  const retryIntervalMs = 5 * 60 * 1000; // 5 minutes
+  try {
+    const res = await fetch("https://setlive.myanmarnode.com/en/3d", {
+      headers: { "User-Agent": "Mozilla/5.0" },
+    });
+    const html = await res.text();
+    const $ = cheerio.load(html);
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      const res = await fetch("https://setlive.myanmarnode.com/en/3d", {
-        headers: { "User-Agent": "Mozilla/5.0" },
-      });
-      const html = await res.text();
-      const $ = cheerio.load(html);
+    const rawLatest = $("p.mt-2.font-mono.text-7xl.leading-none.font-black.tracking-normal.text-ink")
+      .first()
+      .text()
+      .trim();
+    const latest3D = /^\d{3}$/.test(rawLatest) ? rawLatest : null;
 
-      const rawLatest = $("p.mt-2.font-mono.text-7xl.leading-none.font-black.tracking-normal.text-ink")
-        .first()
-        .text()
-        .trim();
-      const latest3D = /^\d{3}$/.test(rawLatest) ? rawLatest : null;
+    // <div class="mt-3 flex items-center justify-center gap-2 text-xs text-ink-muted">...<span>Dec 1, 2026</span>...</div>
+    const heroDateText = $("div.mt-3.flex.items-center.justify-center.gap-2.text-xs.text-ink-muted span")
+      .filter((_, el) => {
+        const txt = $(el).text().trim();
+        return Boolean(txt) && txt !== "·";
+      })
+      .first()
+      .text()
+      .trim() || null;
+    const heroDateISO = heroDateText ? parseDrawDateToISO(heroDateText) : null;
 
-      // <div class="mt-3 flex items-center justify-center gap-2 text-xs text-ink-muted">...<span>Dec 1, 2026</span>...</div>
-      const heroDateText = $("div.mt-3.flex.items-center.justify-center.gap-2.text-xs.text-ink-muted span")
-        .filter((_, el) => {
-          const txt = $(el).text().trim();
-          return Boolean(txt) && txt !== "·";
-        })
-        .first()
-        .text()
-        .trim() || null;
-      const heroDateISO = heroDateText ? parseDrawDateToISO(heroDateText) : null;
+    const history3D = [];
+    $('a[href^="/en/3d/20"]').each((_, el) => {
+      const href = $(el).attr("href") || "";
+      const isoDate = href.replace("/en/3d/", "").trim();
+      const date = $(el).find("p.text-sm.font-bold").text().trim();
+      const prize1st = $(el).find("p.font-mono.text-xs").text().trim().replace("1st Prize ", "");
+      const threeD = $(el).find("span.font-mono.text-lg").text().trim();
+      history3D.push({ isoDate, date, prize1st, threeD });
+    });
 
-      const history3D = [];
-      $('a[href^="/en/3d/20"]').each((_, el) => {
-        const href = $(el).attr("href") || "";
-        const isoDate = href.replace("/en/3d/", "").trim();
-        const date = $(el).find("p.text-sm.font-bold").text().trim();
-        const prize1st = $(el).find("p.font-mono.text-xs").text().trim().replace("1st Prize ", "");
-        const threeD = $(el).find("span.font-mono.text-lg").text().trim();
-        history3D.push({ isoDate, date, prize1st, threeD });
-      });
+    const match = html.match(/Next draw\s*·\s*([A-Za-z]+\s+\d{1,2},\s+\d{4})/);
+    const cleanNextDraw = match && match[1] ? match[1].trim() : null;
+    const nextDrawISO = cleanNextDraw ? parseDrawDateToISO(cleanNextDraw) : null;
 
-      const match = html.match(/Next draw\s*·\s*([A-Za-z]+\s+\d{1,2},\s+\d{4})/);
-      const cleanNextDraw = match && match[1] ? match[1].trim() : null;
-      const nextDrawISO = cleanNextDraw ? parseDrawDateToISO(cleanNextDraw) : null;
+    if (!nextDrawDate && nextDrawISO) {
+      await kvPut("NEXT_3D_DRAW_DATE", nextDrawISO);
+    }
 
-      if (!nextDrawDate && nextDrawISO) {
+    const isInitialEmpty = !existingData.three_d || !existingData.three_d.next_new_day;
+    const isDateMatched = Boolean(expectedDrawISO && heroDateISO && heroDateISO === expectedDrawISO);
+    const hasValidLatest = Boolean(latest3D);
+
+    if (hasValidLatest && (isInitialEmpty || isDateMatched)) {
+      console.log(`3D Data confirmed: latest=${latest3D}, heroDate=${heroDateText}. Saving to KV.`);
+
+      existingData.updated_at = new Date().toISOString();
+      existingData.three_d = {
+        next_new_day: cleanNextDraw,
+        latest: latest3D,
+        history: history3D,
+      };
+      await kvPut("ALL_MARKET_DATA", JSON.stringify(existingData));
+
+      if (nextDrawISO && nextDrawISO !== todayStr) {
         await kvPut("NEXT_3D_DRAW_DATE", nextDrawISO);
       }
-
-      const isInitialEmpty = !existingData.three_d || !existingData.three_d.next_new_day;
-      const isDateMatched = Boolean(expectedDrawISO && heroDateISO && heroDateISO === expectedDrawISO);
-      const hasValidLatest = Boolean(latest3D);
-
-      if (hasValidLatest && (isInitialEmpty || isDateMatched)) {
-        console.log(
-          `3D Data confirmed on attempt ${attempt}/${maxAttempts}: latest=${latest3D}, heroDate=${heroDateText}. Skipping remaining retries.`
-        );
-        if (nextDrawISO && nextDrawISO !== todayStr) {
-          await kvPut("NEXT_3D_DRAW_DATE", nextDrawISO);
-        }
-        return {
-          next_new_day: cleanNextDraw,
-          latest: latest3D,
-          history: history3D,
-        };
-      }
-
-      console.log(
-        `Attempt ${attempt}/${maxAttempts}: Not confirmed yet (latest=${latest3D || "N/A"}, heroDate=${heroDateText || "N/A"}, expected=${expectedDrawRaw || "N/A"}). Waiting 5m...`
-      );
-    } catch (e) {
-      console.error(`3D Attempt ${attempt}/${maxAttempts} error:`, e.message);
+      console.log("3D saved to Cloudflare KV successfully!");
+      return;
     }
 
-    if (attempt < maxAttempts) {
-      await new Promise((r) => setTimeout(r, retryIntervalMs));
-    }
+    console.log(
+      `3D not confirmed yet (latest=${latest3D || "N/A"}, heroDate=${heroDateText || "N/A"}, expected=${expectedDrawRaw || "N/A"}). Keeping old data.`
+    );
+  } catch (e) {
+    console.error("3D check error:", e.message);
+    process.exitCode = 1;
   }
-
-  console.log("3D Data not confirmed after 7 attempts.");
-  return null;
 }
 
 // --- Market Info (SIA MARKET ANALYSIS card) ---
@@ -381,11 +376,16 @@ async function main() {
     return;
   }
 
-  console.log("Starting full update (2D + Currency + 3D)...");
-  const [twoDResult, currencyResult, threeDResult] = await Promise.all([
+  if (MODE === "3d") {
+    await update3DOnce();
+    return;
+  }
+
+  // update mode: 2D + Currency သာ (3D ကို MODE=3d သီးသန့် run မှာ ယူသည်)
+  console.log("Starting full update (2D + Currency)...");
+  const [twoDResult, currencyResult] = await Promise.all([
     fetch2DData(),
     fetchCurrencyData(),
-    fetch3DDataWithRetry(),
   ]);
 
   const existingRaw = await kvGet("ALL_MARKET_DATA");
@@ -412,10 +412,6 @@ async function main() {
 
   if (currencyResult && (currencyResult.buy || currencyResult.sell)) {
     existingData.usd = currencyResult;
-  }
-
-  if (threeDResult) {
-    existingData.three_d = threeDResult;
   }
 
   await kvPut("ALL_MARKET_DATA", JSON.stringify(existingData));
