@@ -1,6 +1,7 @@
 // Selection.js — All-in-one ESM module + CLI runner
 // Pass A/B/C with brakeSet mod-10 check, Rule 4 reorder,
 // exact dedupe & reverse-pair selection (NO hardcoded count limit)
+// Enforces strictly ONE Telegram send per MMT day (unless FORCE_SEND=1)
 
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -241,9 +242,14 @@ export function isMmtHoliday(
 
 async function readState(stateFile) {
   try {
-    return JSON.parse(await fs.readFile(stateFile, "utf8"));
+    const parsed = JSON.parse(await fs.readFile(stateFile, "utf8"));
+    return {
+      lastSentKey: parsed.lastSentKey || null,
+      lastSentDate: parsed.lastSentDate || null,
+      history: Array.isArray(parsed.history) ? parsed.history : [],
+    };
   } catch {
-    return { lastSentKey: null, history: [] };
+    return { lastSentKey: null, lastSentDate: null, history: [] };
   }
 }
 
@@ -282,23 +288,30 @@ export async function runSiaExtraNotifier() {
   const dataUrl = process.env.SIA_DATA_URL || DEFAULT_DATA_URL;
   const botToken = process.env.TELEGRAM_BOT_TOKEN || "";
   const chatId = process.env.TELEGRAM_CHAT_ID_EXTRA || "";
+  const forceSend = process.env.FORCE_SEND === "1";
   const stateFile = path.resolve(
     process.cwd(),
     process.env.SIA_EXTRA_STATE_FILE || DEFAULT_STATE_FILE
   );
+
+  const slotKey = `${mmt.isoDate}::11:00`;
+  const state = await readState(stateFile);
+
+  const alreadySentToday =
+    state.lastSentDate === mmt.isoDate ||
+    state.lastSentKey === slotKey ||
+    state.history.some((item) => item?.mmtDate === mmt.isoDate);
+
+  if (alreadySentToday && !forceSend) {
+    console.log(`Already sent for MMT date ${mmt.isoDate} (${slotKey}). Skipping.`);
+    return;
+  }
 
   const res = await fetch(dataUrl, { cache: "no-store" });
   if (!res.ok) throw new Error(`Fetch failed: ${res.status}`);
   const payload = await res.json();
 
   const { pairs } = computeSiaSelection(payload.market_info_html || "");
-  const slotKey = `${mmt.isoDate}::11:00::${payload.updated_at || ""}::${pairs.join("-")}`;
-
-  const state = await readState(stateFile);
-  if (state.lastSentKey === slotKey) {
-    console.log("Already sent for this slotKey. Skipping.");
-    return;
-  }
 
   const pairsText = pairs.join(", ") || "None";
   const msg = [
@@ -314,9 +327,16 @@ export async function runSiaExtraNotifier() {
   }
 
   state.lastSentKey = slotKey;
+  state.lastSentDate = mmt.isoDate;
   state.history = [
-    ...(state.history || []),
-    { sentAt: new Date().toISOString(), mmtDate: mmt.isoDate, slotKey, pairs },
+    ...state.history,
+    {
+      sentAt: new Date().toISOString(),
+      mmtDate: mmt.isoDate,
+      slotKey,
+      updatedAt: payload.updated_at || null,
+      pairs,
+    },
   ].slice(-50);
   await writeState(stateFile, state);
 }
