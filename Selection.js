@@ -1,6 +1,7 @@
 // Selection.js — All-in-one ESM module + CLI runner
-// Pass A (6/1), Pass B (2-7), Pass C (2-3-4 2-digit pairs), Rule 1-4,
-// reverse-pair selection, MMT holiday check, state isolation & Telegram notify
+// Pass A/B/C generation, Rule 4 reorder, reverse-pair selection,
+// allowed-digits guard (exclude brake-only digits like 5), brake confirmation,
+// MMT holiday check, state isolation & Telegram notify
 
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -72,30 +73,23 @@ export function runPass({
   crossA,
   crossB,
   topSet,
-  brakeSet,
   isTopBase = false,
 }) {
   const hits = [];
 
   if (isTopBase) {
     for (const [x, y] of makePairs2Digit(baseDigits)) {
-      if (brakeSet.has(mod10Sum(x, y))) {
-        hits.push(`${x}${y}`);
-      }
+      hits.push(`${x}${y}`);
     }
   } else if (baseDigits.length >= 2) {
     const [x, y] = baseDigits;
-    if (brakeSet.has(mod10Sum(x, y))) {
-      hits.push(`${x}${y}`);
-    }
+    hits.push(`${x}${y}`);
   }
 
   const crossCheck = (otherDigits) => {
     for (const b of baseDigits) {
       for (const o of otherDigits) {
-        if (brakeSet.has(mod10Sum(b, o))) {
-          hits.push(`${b}${o}`);
-        }
+        hits.push(`${b}${o}`);
       }
     }
   };
@@ -166,9 +160,27 @@ export function selectBestPairs(allRows, topSet) {
   return winners.sort((a, b) => Number(a.pair) - Number(b.pair));
 }
 
+// Confirm helper: keep only pairs whose digits are allowed and mod-10 sum is in brakeSet
+export function confirmWithBrake(list, brakeSet, allowedDigitsSet = null) {
+  return list.filter((item) => {
+    const [a, b] = item.pair.split("").map(Number);
+    if (allowedDigitsSet && allowedDigitsSet.size > 0) {
+      if (!allowedDigitsSet.has(a) || !allowedDigitsSet.has(b)) return false;
+    }
+    if (!brakeSet || brakeSet.size === 0) return true;
+    return brakeSet.has(mod10Sum(a, b));
+  });
+}
+
 export function computeSiaSelection(marketInfoHtml = "") {
   const { primaryOne, secondaryOne, topSet, brakeSet } =
     extractMarketMarkers(marketInfoHtml);
+
+  const allowedDigitsSet = new Set([
+    ...primaryOne,
+    ...secondaryOne,
+    ...topSet,
+  ]);
 
   const passA = runPass({
     passName: "A",
@@ -176,7 +188,6 @@ export function computeSiaSelection(marketInfoHtml = "") {
     crossA: secondaryOne,
     crossB: topSet,
     topSet,
-    brakeSet,
     isTopBase: false,
   });
 
@@ -186,7 +197,6 @@ export function computeSiaSelection(marketInfoHtml = "") {
     crossA: primaryOne,
     crossB: topSet,
     topSet,
-    brakeSet,
     isTopBase: false,
   });
 
@@ -196,11 +206,11 @@ export function computeSiaSelection(marketInfoHtml = "") {
     crossA: primaryOne,
     crossB: secondaryOne,
     topSet,
-    brakeSet,
     isTopBase: true,
   });
 
-  const finalList = selectBestPairs([...passA, ...passB, ...passC], topSet);
+  const merged = selectBestPairs([...passA, ...passB, ...passC], topSet);
+  const finalList = confirmWithBrake(merged, brakeSet, allowedDigitsSet);
 
   return {
     markers: {
@@ -220,13 +230,16 @@ export function getMmtContext(nowMs = Date.now()) {
   const mmtDate = new Date(nowMs + 6.5 * 60 * 60 * 1000);
   return {
     isoDate: mmtDate.toISOString().slice(0, 10),
-    day: mmtDate.getUTCDay(), // 0=Sun, 6=Sat
+    day: mmtDate.getUTCDay(),
     hour: mmtDate.getUTCHours(),
     minute: mmtDate.getUTCMinutes(),
   };
 }
 
-export function isMmtHoliday(isoDate, extraHolidaysEnv = process.env.MMT_HOLIDAYS || "") {
+export function isMmtHoliday(
+  isoDate,
+  extraHolidaysEnv = process.env.MMT_HOLIDAYS || ""
+) {
   const holidays = new Set(
     String(extraHolidaysEnv)
       .split(",")
@@ -288,7 +301,7 @@ export async function runSiaExtraNotifier() {
   if (!res.ok) throw new Error(`Fetch failed: ${res.status}`);
   const payload = await res.json();
 
-  const { pairs, finalList } = computeSiaSelection(payload.market_info_html || "");
+  const { pairs } = computeSiaSelection(payload.market_info_html || "");
   const slotKey = `${mmt.isoDate}::11:00::${payload.updated_at || ""}::${pairs.join("-")}`;
 
   const state = await readState(stateFile);
@@ -297,12 +310,11 @@ export async function runSiaExtraNotifier() {
     return;
   }
 
-  const pairsText = finalList.map((x) => `${x.pair}(${x.count})`).join(", ") || "None";
+  const pairsText = pairs.join(", ") || "None";
   const msg = [
-    "📊 SIA Extra Filter (Pass A/B/C)",
+    "📊 SIA Extra Filter",
     `📅 MMT: ${mmt.isoDate} 11:00 AM`,
-    `🕒 Updated: ${payload.updated_at || "N/A"}`,
-    `🎯 Final (${finalList.length}): ${pairsText}`,
+    `🎯 ရွေးချယ်မှု: ${pairsText}`,
   ].join("\n");
 
   if (!botToken || !chatId) {
@@ -320,7 +332,8 @@ export async function runSiaExtraNotifier() {
 }
 
 const isDirectRun =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
 
 if (isDirectRun) {
   runSiaExtraNotifier().catch((err) => {
