@@ -1,7 +1,6 @@
 // Selection.js — All-in-one ESM module + CLI runner
-// Pass A/B/C generation, Rule 4 reorder, reverse-pair selection,
-// allowed-digits guard (exclude brake-only digits like 5), brake confirmation,
-// MMT holiday check, state isolation & Telegram notify
+// Pass A/B/C with brakeSet mod-10 check, Rule 4 reorder,
+// exact dedupe & reverse-pair selection (NO hardcoded count limit)
 
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -67,39 +66,46 @@ export function applyRule4Reorder(pairStr, topSet) {
   return `${a}${b}`;
 }
 
+function collectBrakePairs(pairs, brakeSet) {
+  if (!brakeSet || brakeSet.size === 0) return [];
+  return pairs.filter(([a, b]) => brakeSet.has(mod10Sum(a, b)));
+}
+
 export function runPass({
   passName,
   baseDigits,
   crossA,
   crossB,
   topSet,
+  brakeSet,
   isTopBase = false,
 }) {
-  const hits = [];
+  const rawPairs = [];
 
+  // Rule 1: internal base pairs
   if (isTopBase) {
-    for (const [x, y] of makePairs2Digit(baseDigits)) {
-      hits.push(`${x}${y}`);
-    }
+    rawPairs.push(...makePairs2Digit(baseDigits));
   } else if (baseDigits.length >= 2) {
-    const [x, y] = baseDigits;
-    hits.push(`${x}${y}`);
+    rawPairs.push([baseDigits[0], baseDigits[1]]);
   }
 
-  const crossCheck = (otherDigits) => {
-    for (const b of baseDigits) {
-      for (const o of otherDigits) {
-        hits.push(`${b}${o}`);
-      }
+  // Rule 2 & Rule 3: cross pairs with other sets
+  for (const b of baseDigits) {
+    for (const o of crossA) {
+      rawPairs.push([b, o]);
     }
-  };
+    for (const o of crossB) {
+      rawPairs.push([b, o]);
+    }
+  }
 
-  crossCheck(crossA);
-  crossCheck(crossB);
+  // brakeSet confirmation (mod-10 sum)
+  const confirmed = collectBrakePairs(rawPairs, brakeSet);
 
-  return hits.map((pair) => ({
+  // Rule 4 reorder
+  return confirmed.map(([a, b]) => ({
     pass: passName,
-    pair: applyRule4Reorder(pair, topSet),
+    pair: applyRule4Reorder(`${a}${b}`, topSet),
   }));
 }
 
@@ -160,27 +166,9 @@ export function selectBestPairs(allRows, topSet) {
   return winners.sort((a, b) => Number(a.pair) - Number(b.pair));
 }
 
-// Confirm helper: keep only pairs whose digits are allowed and mod-10 sum is in brakeSet
-export function confirmWithBrake(list, brakeSet, allowedDigitsSet = null) {
-  return list.filter((item) => {
-    const [a, b] = item.pair.split("").map(Number);
-    if (allowedDigitsSet && allowedDigitsSet.size > 0) {
-      if (!allowedDigitsSet.has(a) || !allowedDigitsSet.has(b)) return false;
-    }
-    if (!brakeSet || brakeSet.size === 0) return true;
-    return brakeSet.has(mod10Sum(a, b));
-  });
-}
-
 export function computeSiaSelection(marketInfoHtml = "") {
   const { primaryOne, secondaryOne, topSet, brakeSet } =
     extractMarketMarkers(marketInfoHtml);
-
-  const allowedDigitsSet = new Set([
-    ...primaryOne,
-    ...secondaryOne,
-    ...topSet,
-  ]);
 
   const passA = runPass({
     passName: "A",
@@ -188,6 +176,7 @@ export function computeSiaSelection(marketInfoHtml = "") {
     crossA: secondaryOne,
     crossB: topSet,
     topSet,
+    brakeSet,
     isTopBase: false,
   });
 
@@ -197,6 +186,7 @@ export function computeSiaSelection(marketInfoHtml = "") {
     crossA: primaryOne,
     crossB: topSet,
     topSet,
+    brakeSet,
     isTopBase: false,
   });
 
@@ -206,11 +196,11 @@ export function computeSiaSelection(marketInfoHtml = "") {
     crossA: primaryOne,
     crossB: secondaryOne,
     topSet,
+    brakeSet,
     isTopBase: true,
   });
 
-  const merged = selectBestPairs([...passA, ...passB, ...passC], topSet);
-  const finalList = confirmWithBrake(merged, brakeSet, allowedDigitsSet);
+  const finalList = selectBestPairs([...passA, ...passB, ...passC], topSet);
 
   return {
     markers: {
