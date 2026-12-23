@@ -25,114 +25,14 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Run SIA Extra Notifier (MMT + Holiday Check)
+      - name: Run Selection.js
         env:
           TZ: Asia/Yangon
-          SIA_DATA_URL: https://data-sia-result.zinwinhtut-zwh.workers.dev/app
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID_EXTRA: ${{ secrets.TELEGRAM_CHAT_ID_EXTRA }}
           SIA_EXTRA_STATE_FILE: state/sent_slots_extra.json
-        run: |
-          node --input-type=module -e '
-            import fs from "node:fs/promises";
-            import path from "node:path";
-            import { computeSiaSelection } from "./Selection.js";
-            import * as extraNotify from "./scripts/telegram_extra_notify.mjs";
-
-            // Myanmar Time (UTC+6:30) date/time helper
-            const nowMmt = new Date(Date.now() + 6.5 * 60 * 60 * 1000);
-            const mmtIsoDate = nowMmt.toISOString().slice(0, 10);
-            const mmtDay = nowMmt.getUTCDay(); // 0=Sun, 6=Sat
-            const mmtHour = nowMmt.getUTCHours();
-            const mmtMinute = nowMmt.getUTCMinutes();
-
-            if (mmtDay === 0 || mmtDay === 6) {
-              console.log(`Weekend in MMT (${mmtIsoDate}). Skipping.`);
-              process.exit(0);
-            }
-
-            let isHoliday = false;
-            if (typeof extraNotify.isHoliday === "function") {
-              isHoliday = await extraNotify.isHoliday(mmtIsoDate);
-            } else if (typeof extraNotify.isMyanmarHoliday === "function") {
-              isHoliday = await extraNotify.isMyanmarHoliday(mmtIsoDate);
-            }
-
-            const fallbackHolidays = new Set([
-              // Optional fallback MMT holiday dates (YYYY-MM-DD)
-            ]);
-
-            if (isHoliday || fallbackHolidays.has(mmtIsoDate)) {
-              console.log(`Holiday in MMT (${mmtIsoDate}). Skipping.`);
-              process.exit(0);
-            }
-
-            const stateFile = path.resolve(
-              process.cwd(),
-              process.env.SIA_EXTRA_STATE_FILE || "state/sent_slots_extra.json"
-            );
-            const dataUrl = process.env.SIA_DATA_URL;
-            const botToken = process.env.TELEGRAM_BOT_TOKEN || "";
-            const chatId = process.env.TELEGRAM_CHAT_ID_EXTRA || "";
-
-            const res = await fetch(dataUrl, { cache: "no-store" });
-            if (!res.ok) throw new Error(`Fetch failed: ${res.status}`);
-            const payload = await res.json();
-
-            const { pairs, finalList } = computeSiaSelection(payload.market_info_html || "");
-            const slotKey = `${mmtIsoDate}::${String(mmtHour).padStart(2, "0")}:${String(mmtMinute).padStart(2, "0")}::${payload.updated_at || ""}::${pairs.join("-")}`;
-
-            let state = { lastSentKey: null, history: [] };
-            try {
-              state = JSON.parse(await fs.readFile(stateFile, "utf8"));
-            } catch {}
-
-            if (state.lastSentKey === slotKey) {
-              console.log("Already sent for this slotKey. Skipping.");
-              process.exit(0);
-            }
-
-            const pairsText = finalList.map((x) => `${x.pair}(${x.count})`).join(", ") || "None";
-            const msg = [
-              "📊 SIA Extra Filter (Pass A/B/C)",
-              `📅 MMT: ${mmtIsoDate} 11:00 AM`,
-              `🕒 Updated: ${payload.updated_at || "N/A"}`,
-              `🎯 Final (${finalList.length}): ${pairsText}`,
-            ].join("\n");
-
-            if (!botToken || !chatId) {
-              console.log("[DRY-RUN]\n" + msg);
-            } else if (typeof extraNotify.sendCustomAlert === "function") {
-              await extraNotify.sendCustomAlert({
-                botToken,
-                chatId,
-                message: msg,
-                date: mmtIsoDate,
-                kind: "sia-extra",
-              });
-            } else {
-              const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-                method: "POST",
-                headers: { "content-type": "application/json" },
-                body: JSON.stringify({
-                  chat_id: chatId,
-                  text: msg,
-                  disable_web_page_preview: true,
-                }),
-              });
-              if (!tgRes.ok) {
-                throw new Error(`Telegram failed: ${tgRes.status} ${await tgRes.text()}`);
-              }
-            }
-
-            state.lastSentKey = slotKey;
-            state.history = [
-              ...(state.history || []),
-              { sentAt: new Date().toISOString(), mmtIsoDate, slotKey, pairs },
-            ].slice(-50);
-            await fs.mkdir(path.dirname(stateFile), { recursive: true });
-            await fs.writeFile(stateFile, JSON.stringify(state, null, 2), "utf8");
-          '
+          MMT_HOLIDAYS: ${{ vars.MMT_HOLIDAYS }}
+        run: node Selection.js
 
       - name: Commit updated extra state
         run: |
