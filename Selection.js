@@ -1,5 +1,13 @@
-// Selection.js — ESM ready-to-paste module
-// Pass A (6/1), Pass B (2-7), Pass C (2-3-4 2-digit pairs), Rule 1-4, dedupe & reverse-pair selection
+// Selection.js — All-in-one ESM module + CLI runner
+// Pass A (6/1), Pass B (2-7), Pass C (2-3-4 2-digit pairs), Rule 1-4,
+// reverse-pair selection, MMT holiday check, state isolation & Telegram notify
+
+import fs from "node:fs/promises";
+import path from "node:path";
+
+const DEFAULT_DATA_URL =
+  "https://data-sia-result.zinwinhtut-zwh.workers.dev/app";
+const DEFAULT_STATE_FILE = "state/sent_slots_extra.json";
 
 function parseDigits(raw = "") {
   return (String(raw).match(/\d/g) || []).map(Number);
@@ -205,4 +213,118 @@ export function computeSiaSelection(marketInfoHtml = "") {
     finalList,
     pairs: finalList.map((x) => x.pair),
   };
+}
+
+// Myanmar Time (UTC+6:30) helper
+export function getMmtContext(nowMs = Date.now()) {
+  const mmtDate = new Date(nowMs + 6.5 * 60 * 60 * 1000);
+  return {
+    isoDate: mmtDate.toISOString().slice(0, 10),
+    day: mmtDate.getUTCDay(), // 0=Sun, 6=Sat
+    hour: mmtDate.getUTCHours(),
+    minute: mmtDate.getUTCMinutes(),
+  };
+}
+
+export function isMmtHoliday(isoDate, extraHolidaysEnv = process.env.MMT_HOLIDAYS || "") {
+  const holidays = new Set(
+    String(extraHolidaysEnv)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+  return holidays.has(isoDate);
+}
+
+async function readState(stateFile) {
+  try {
+    return JSON.parse(await fs.readFile(stateFile, "utf8"));
+  } catch {
+    return { lastSentKey: null, history: [] };
+  }
+}
+
+async function writeState(stateFile, state) {
+  await fs.mkdir(path.dirname(stateFile), { recursive: true });
+  await fs.writeFile(stateFile, JSON.stringify(state, null, 2), "utf8");
+}
+
+async function sendTelegram(botToken, chatId, text) {
+  const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      chat_id: chatId,
+      text,
+      disable_web_page_preview: true,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`Telegram failed: ${res.status} ${await res.text()}`);
+  }
+}
+
+export async function runSiaExtraNotifier() {
+  const mmt = getMmtContext();
+  if (mmt.day === 0 || mmt.day === 6) {
+    console.log(`Weekend in MMT (${mmt.isoDate}). Skipping.`);
+    return;
+  }
+
+  if (isMmtHoliday(mmt.isoDate)) {
+    console.log(`Holiday in MMT (${mmt.isoDate}). Skipping.`);
+    return;
+  }
+
+  const dataUrl = process.env.SIA_DATA_URL || DEFAULT_DATA_URL;
+  const botToken = process.env.TELEGRAM_BOT_TOKEN || "";
+  const chatId = process.env.TELEGRAM_CHAT_ID_EXTRA || "";
+  const stateFile = path.resolve(
+    process.cwd(),
+    process.env.SIA_EXTRA_STATE_FILE || DEFAULT_STATE_FILE
+  );
+
+  const res = await fetch(dataUrl, { cache: "no-store" });
+  if (!res.ok) throw new Error(`Fetch failed: ${res.status}`);
+  const payload = await res.json();
+
+  const { pairs, finalList } = computeSiaSelection(payload.market_info_html || "");
+  const slotKey = `${mmt.isoDate}::11:00::${payload.updated_at || ""}::${pairs.join("-")}`;
+
+  const state = await readState(stateFile);
+  if (state.lastSentKey === slotKey) {
+    console.log("Already sent for this slotKey. Skipping.");
+    return;
+  }
+
+  const pairsText = finalList.map((x) => `${x.pair}(${x.count})`).join(", ") || "None";
+  const msg = [
+    "📊 SIA Extra Filter (Pass A/B/C)",
+    `📅 MMT: ${mmt.isoDate} 11:00 AM`,
+    `🕒 Updated: ${payload.updated_at || "N/A"}`,
+    `🎯 Final (${finalList.length}): ${pairsText}`,
+  ].join("\n");
+
+  if (!botToken || !chatId) {
+    console.log("[DRY-RUN]\n" + msg);
+  } else {
+    await sendTelegram(botToken, chatId, msg);
+  }
+
+  state.lastSentKey = slotKey;
+  state.history = [
+    ...(state.history || []),
+    { sentAt: new Date().toISOString(), mmtDate: mmt.isoDate, slotKey, pairs },
+  ].slice(-50);
+  await writeState(stateFile, state);
+}
+
+const isDirectRun =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+
+if (isDirectRun) {
+  runSiaExtraNotifier().catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  });
 }
