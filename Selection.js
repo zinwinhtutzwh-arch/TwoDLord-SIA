@@ -1,4 +1,4 @@
-// Selection.js — All-in-one ESM module + CLI runner
+// Selection.js — All-in-one ESM module + CLI runner (with temporary debug logs)
 // Pass A/B/C with brakeSet mod-10 check, Rule 4 reorder,
 // exact dedupe & reverse-pair selection (NO hardcoded count limit)
 
@@ -291,7 +291,16 @@ export async function runSiaExtraNotifier() {
   if (!res.ok) throw new Error(`Fetch failed: ${res.status}`);
   const payload = await res.json();
 
-  const { pairs } = computeSiaSelection(payload.market_info_html || "");
+  const selection = computeSiaSelection(payload.market_info_html || "");
+  const { markers, passes, finalList, pairs } = selection;
+
+  // Temporary debug logs before Telegram send
+  console.log("[DEBUG] payload.updated_at:", payload.updated_at);
+  console.log("[DEBUG] markers:", JSON.stringify(markers));
+  console.log("[DEBUG] passes:", JSON.stringify(passes));
+  console.log("[DEBUG] finalList:", JSON.stringify(finalList));
+  console.log("[DEBUG] final pairs:", JSON.stringify(pairs));
+
   const slotKey = `${mmt.isoDate}::11:00::${payload.updated_at || ""}::${pairs.join("-")}`;
 
   const state = await readState(stateFile);
