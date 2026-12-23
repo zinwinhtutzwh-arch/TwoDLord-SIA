@@ -1,4 +1,4 @@
-// Selection.js — All-in-one ESM module + CLI runner (with temporary debug logs)
+// Selection.js — All-in-one ESM module + CLI runner
 // Pass A/B/C with brakeSet mod-10 check, Rule 4 reorder,
 // exact dedupe & reverse-pair selection (NO hardcoded count limit)
 
@@ -10,28 +10,28 @@ const DEFAULT_DATA_URL =
 const DEFAULT_STATE_FILE = "state/sent_slots_extra.json";
 
 function parseDigits(raw = "") {
-  return (String(raw).match(/\d/g) || []).map(Number);
+  const digits = (String(raw).match(/\d/g) || []).map(Number);
+  return [...new Set(digits)];
 }
 
 export function extractMarketMarkers(html = "") {
-  const clean = String(html)
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/\s+/g, " ");
+  const rawHtml = String(html);
 
-  const grab = (pattern) => {
-    const m = clean.match(pattern);
+  const grabSpan = (labelPattern, sourceHtml = rawHtml) => {
+    const m = sourceHtml.match(
+      new RegExp(`${labelPattern}\\s*:\\s*<\\/span>\\s*<span[^>]*>([^<]+)<`, "i")
+    );
     return m ? parseDigits(m[1]) : [];
   };
 
-  const secondaryOne = grab(
-    /Secondary\s+Set-Index\s+One\s+Change\s*:\s*([0-9\-\/\s]+)/i
+  const secondaryOne = grabSpan("Secondary\\s+Set-Index\\s+One\\s+Change");
+  const withoutSecondary = rawHtml.replace(
+    /Secondary\s+Set-Index\s+One\s+Change[\s\S]*?<\/div>/i,
+    ""
   );
-  const primaryOne = grab(
-    /(?<!Secondary\s+)Set-Index\s+One\s+Change\s*:\s*([0-9\-\/\s]+)/i
-  );
-  const topSet = grab(/Set\s+Top(?:\s*\([^)]*\))?\s*:\s*([0-9\-\/\s]+)/i);
-  const brakeSet = grab(/SetIndex\s+Brake\s*:\s*([0-9\-\/\s]+)/i);
+  const primaryOne = grabSpan("Set-Index\\s+One\\s+Change", withoutSecondary);
+  const topSet = grabSpan("Set\\s+Top(?:\\s*\\([^)]*\\))?");
+  const brakeSet = grabSpan("SetIndex\\s+Brake");
 
   return {
     primaryOne,
@@ -291,16 +291,7 @@ export async function runSiaExtraNotifier() {
   if (!res.ok) throw new Error(`Fetch failed: ${res.status}`);
   const payload = await res.json();
 
-  const selection = computeSiaSelection(payload.market_info_html || "");
-  const { markers, passes, finalList, pairs } = selection;
-
-  // Temporary debug logs before Telegram send
-  console.log("[DEBUG] payload.updated_at:", payload.updated_at);
-  console.log("[DEBUG] markers:", JSON.stringify(markers));
-  console.log("[DEBUG] passes:", JSON.stringify(passes));
-  console.log("[DEBUG] finalList:", JSON.stringify(finalList));
-  console.log("[DEBUG] final pairs:", JSON.stringify(pairs));
-
+  const { pairs } = computeSiaSelection(payload.market_info_html || "");
   const slotKey = `${mmt.isoDate}::11:00::${payload.updated_at || ""}::${pairs.join("-")}`;
 
   const state = await readState(stateFile);
