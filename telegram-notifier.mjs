@@ -39,8 +39,8 @@ const MONTH_MAP = {
 };
 
 const CARD_LABEL_MAP = [
-  [/Set-Index One Change/gi, "၀မ်းချိန်း"],
   [/Secondary Set-Index One Change/gi, "အရံချိန်း"],
+  [/Set-Index One Change/gi, "၀မ်းချိန်း"],
   [/Set Top\s*\(ထိပ်\)/gi, "နေကုန်ထိပ်"],
   [/SetIndex Brake/gi, "ဘရိတ်"]
 ];
