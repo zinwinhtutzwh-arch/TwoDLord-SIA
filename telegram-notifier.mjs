@@ -38,6 +38,13 @@ const MONTH_MAP = {
   dec: "12", december: "12"
 };
 
+const CARD_LABEL_MAP = [
+  [/Set-Index One Change/gi, "၀မ်းချိန်း"],
+  [/Secondary Set-Index One Change/gi, "အရံချိန်း"],
+  [/Set Top\s*\(ထိပ်\)/gi, "နေကုန်ထိပ်"],
+  [/SetIndex Brake/gi, "ဘရိတ်"]
+];
+
 // --- Helpers ---
 function isValidValue(val) {
   if (val === null || val === undefined) return false;
@@ -443,6 +450,14 @@ function extractUserHtmlSlice(raw) {
     .replace(/"?\s*,?\s*$/, "");
 }
 
+function applyCardLabelMap(text) {
+  let out = String(text);
+  for (const [pattern, replacement] of CARD_LABEL_MAP) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
+}
+
 function formatHtmlCardForTelegram(rawPayload) {
   if (!isValidValue(rawPayload)) return null;
 
@@ -456,7 +471,7 @@ function formatHtmlCardForTelegram(rawPayload) {
     .replace(/<\/span>/gi, " ")
     .replace(/<[^>]+>/g, "")
     .replace(/\u00a0/gi, " ")
-    .replace(/ /gi, " ")
+    .replace(/ /gi, " ")
     .replace(/</gi, "<")
     .replace(/>/gi, ">")
     .replace(/"/gi, '"')
@@ -465,7 +480,7 @@ function formatHtmlCardForTelegram(rawPayload) {
 
   const rawLines = html
     .split(/\r?\n/)
-    .map((l) => l.replace(/\s+/g, " ").trim())
+    .map((l) => applyCardLabelMap(l).replace(/\s+/g, " ").trim())
     .filter((l) => l.length > 0 && !/^[\[\]{}"',\\]+$/.test(l));
 
   if (rawLines.length === 0) return null;
