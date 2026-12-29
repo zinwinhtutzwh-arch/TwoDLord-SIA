@@ -1,4 +1,5 @@
 import * as cheerio from "cheerio";
+import crypto from "node:crypto";
 
 const CF_ACCOUNT_ID = process.env.CF_ACCOUNT_ID;
 const CF_NAMESPACE_ID = process.env.CF_NAMESPACE_ID;
@@ -257,6 +258,7 @@ async function update3DOnce() {
 
 // --- Market Info (SIA MARKET ANALYSIS card) ---
 const MARKET_INFO_KEY = "market_info_html";
+const MARKET_INFO_META_KEY = "market_info_meta";
 const MARKET_INFO_TTL = 7 * 24 * 60 * 60;
 const MARKET_INFO_MAX_RETRIES = 3;
 const MARKET_INFO_RETRY_DELAY_MS = 10 * 1000;
@@ -283,6 +285,28 @@ function unescapeDeep(str) {
       .replace(/\\t/g, " ");
   }
   return out;
+}
+
+function extractCardDate(html) {
+  // ISO date (e.g. 2026-12-29)
+  const isoMatch = html.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
+  if (isoMatch) return isoMatch[1];
+
+  // Readable date (e.g. Dec 29, 2026)
+  const text = cheerio.load(html).text().replace(/\s+/g, " ").trim();
+  const namedMatch = text.match(
+    /\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},\s+20\d{2}\b/i
+  );
+  if (namedMatch) {
+    const parsed = new Date(`${namedMatch[0]} 12:00:00 UTC`);
+    if (!Number.isNaN(parsed.getTime())) return parsed.toISOString().split("T")[0];
+    return namedMatch[0];
+  }
+  return null;
+}
+
+function sha256(str) {
+  return crypto.createHash("sha256").update(str).digest("hex");
 }
 
 function extractCardHtml(raw) {
@@ -322,10 +346,14 @@ function extractCardHtml(raw) {
 async function updateMarketInfo() {
   if (!SHEET_DOGET_URL) throw new Error("Missing SHEET_DOGET_URL environment variable");
 
-  const existingHtml = await kvGet(MARKET_INFO_KEY);
-  if (!FORCE_UPDATE && existingHtml && /SIA MARKET ANALYSIS/i.test(existingHtml)) {
-    console.log("market_info_html already exists in KV. Skipping Sheet fetch.");
-    return;
+  const metaRaw = await kvGet(MARKET_INFO_META_KEY);
+  let prevMeta = null;
+  if (metaRaw) {
+    try {
+      prevMeta = JSON.parse(metaRaw);
+    } catch {
+      prevMeta = null;
+    }
   }
 
   const totalAttempts = MARKET_INFO_MAX_RETRIES + 1;
@@ -340,9 +368,25 @@ async function updateMarketInfo() {
       const html = extractCardHtml(raw);
 
       if (html) {
+        const cardDate = extractCardDate(html) || getMyanmarDate();
+        const hash = sha256(html);
+
+        const isSameDate = prevMeta?.date && prevMeta.date === cardDate;
+        const isSameHash = prevMeta?.hash && prevMeta.hash === hash;
+
+        if (!FORCE_UPDATE && isSameDate && isSameHash) {
+          console.log(`market_info_html unchanged for date=${cardDate}. Skipping KV write.`);
+          return;
+        }
+
         await kvPut(MARKET_INFO_KEY, html, { expirationTtl: MARKET_INFO_TTL });
+        await kvPut(
+          MARKET_INFO_META_KEY,
+          JSON.stringify({ date: cardDate, hash, updated_at: new Date().toISOString() }),
+          { expirationTtl: MARKET_INFO_TTL }
+        );
         console.log(
-          `market_info_html saved to KV (${html.length} chars, TTL ${MARKET_INFO_TTL}s) on attempt ${attempt}/${totalAttempts}.`
+          `market_info_html saved to KV (date=${cardDate}, ${html.length} chars, TTL ${MARKET_INFO_TTL}s) on attempt ${attempt}/${totalAttempts}.`
         );
         return;
       }
@@ -409,7 +453,6 @@ async function main() {
     fetchCurrencyData(),
   ]);
 
-  // Save မလုပ်ခင် KV ကို ပြန်ဖတ်ပြီး merge လုပ် (overlap ဖြစ်ခဲ့ရင် overwrite လျော့စေရန်)
   const latestRaw = await kvGet("ALL_MARKET_DATA");
   const latestData = latestRaw ? JSON.parse(latestRaw) : existingData;
   const latest2D = latestData.modern_internet || {
