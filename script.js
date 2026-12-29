@@ -1,7 +1,6 @@
 const { initializeApp, cert } = require("firebase-admin/app");
 const { getFirestore, FieldValue } = require("firebase-admin/firestore");
 const axios = require("axios");
-const cheerio = require("cheerio");
 
 let serviceAccount;
 if (process.env.FIREBASE_SERVICE_ACCOUNT) {
@@ -18,18 +17,16 @@ const db = getFirestore();
 
 // ⚙️ Live fetch settings
 const THAI_STOCK_URL = "https://api.thaistock2d.com/live";
-const SETLIVE_URL = "https://setlive.myanmarnode.com/en/2d";
-const POLL_INTERVAL_MS = 1000;          // Primary / Crazybossy polling အကြိမ်ကြား
+const POLL_INTERVAL_MS = 1000;          // Primary polling အကြိမ်ကြား
 const MAX_WAIT_MS = 10 * 60 * 1000;     // အများဆုံး စောင့်မည့်အချိန် (၁၀ မိနစ်)
 const STRIP_COMMAS = false;             // true ဆိုရင် "1,441.49" ကို "1441.49" အဖြစ် သိမ်းမည်
 
-// 🥈 Setlive (Backup 1) အချိန်သတ်မှတ်ချက်များ
-const SETLIVE_WINDOW_MS = 15 * 1000;    // အဆင့် (က): ၁၅ စက္ကန့်အထိ စောင့်မည်
-const SETLIVE_RETRY_MS = 5 * 1000;      // အဆင့် (က): ၅ စက္ကန့်တစ်ခါ retry
-const SETLIVE_EXTRA_AT_MS = [22500, 30000]; // အဆင့် (ခ): ၁၅s ကျော်ပြီး primary/setlive နှစ်ခုလုံးမရရင် t=22.5s, t=30s မှာ ၂ ကြိမ်ပဲ
-
-// 🥉 Crazybossy (Backup 2) - နောက်ဆုံး fallback
-const CRAZY_START_MS = 30 * 1000;       // စတင်ပြီး ၃၀ စက္ကန့်ကျော်မှ စ poll မည်
+// 🥈 Crazybossy အချိန်သတ်မှတ်ချက်များ
+const CRAZY_WINDOW_MS = 15 * 1000;          // အဆင့် (က): 0–15s အတွင်း 5s တစ်ခါ
+const CRAZY_RETRY_MS = 5 * 1000;
+const CRAZY_EXTRA_AT_MS = [22500, 30000];   // အဆင့် (ခ): t=22.5s, t=30s မှာ ၂ ကြိမ်
+const CRAZY_LATE_INTERVAL_MS = 15 * 1000;   // အဆင့် (ဂ): t > 30s မှာ 15s တစ်ခါ
+const CRAZY_LATE_MAX_TRIES = 6;             // အဆင့် (ဂ): ၆ ကြိမ် (t=45s, 60s, 75s, 90s, 105s, 120s)
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -67,10 +64,9 @@ async function isHolidayOrWeekend() {
   return false;
 }
 
-// 📅 အနီးဆုံး အတိတ်ဖွင့်ရက် (Last Business/Trading Day) ကို ရှာပေးမည့် Function
 async function getLastBusinessDay() {
   let date = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Yangon" }));
-  date.setDate(date.getDate() - 1); // မနေ့က စတင်စစ်မည်
+  date.setDate(date.getDate() - 1);
 
   let holidays = [];
   try {
@@ -85,25 +81,23 @@ async function getLastBusinessDay() {
   }
 
   while (true) {
-    const dayOfWeek = date.getDay(); // 0 = Sun, 6 = Sat
+    const dayOfWeek = date.getDay();
     const dateStr = date.toLocaleDateString('en-CA', { timeZone: 'Asia/Yangon' });
 
     const isWeekend = (dayOfWeek === 0 || dayOfWeek === 6);
     const isHoliday = holidays.includes(dateStr);
 
     if (!isWeekend && !isHoliday) {
-      return dateStr; // ဖွင့်ရက်စွဲ ရပြီဆိုပါက Return ပြန်မည်
+      return dateStr;
     }
 
-    date.setDate(date.getDate() - 1); // စနေ/တနင်္ဂနွေ သို့မဟုတ် ပိတ်ရက်ဖြစ်ပါက ၁ ရက် ထပ်ဆုတ်မည်
+    date.setDate(date.getDate() - 1);
   }
 }
 
-// 📌 Morning Archive Task - ပိတ်ရက်စစ်ဆေးခြင်း (Holiday/Weekend check) ထည့်သွင်းထားသည်
 async function morningArchiveTask() {
   console.log("Running Morning Archive Task (Direct Firebase Archive)...");
 
-  // 🛑 ဒီနေ့ဟာ ပိတ်ရက် သို့မဟုတ် စနေ၊တနင်္ဂနွေ ဖြစ်နေရင် Archive task ကို ကျော်သွားမည်
   if (await isHolidayOrWeekend()) {
     console.log("Today is a weekend or holiday. Skipping morning archive task.");
     return;
@@ -123,7 +117,6 @@ async function morningArchiveTask() {
       await db.collection("history").doc(archiveDateStr).set(data);
       console.log(`Archived latest data to history/${archiveDateStr}`);
 
-      // 🚀 Cloudflare Worker ကို morning session / clear လုပ်ရန် ချက်ချင်း လှမ်းနိုးမည်
       const cfWorkerUrl = process.env.CF_WORKER_URL;
       if (cfWorkerUrl) {
         try {
@@ -165,10 +158,9 @@ async function morningArchiveTask() {
   }
 }
 
-// 🎯 Target Time အတိအကျကို တွက်ထုတ်မည့် Helper Function (Asia/Yangon အချိန်အရ)
 function getTargetDateTime(sectionName) {
   const now = new Date();
-  const yangonDateStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Yangon' }); // YYYY-MM-DD
+  const yangonDateStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Yangon' });
   
   let targetHour = 12;
   let targetMinute = 1;
@@ -185,11 +177,6 @@ function getTargetDateTime(sectionName) {
   return new Date(targetString).getTime();
 }
 
-// ─────────────────────────────────────────────────────────────
-// 🧩 Live data sources (primary → setlive → crazybossy)
-// ─────────────────────────────────────────────────────────────
-
-// Session တစ်ခုချင်းစီအတွက် source တစ်ခုချင်းစီက သုံးမယ့် တန်ဖိုးများ
 function getSessionConfig(sectionName) {
   const name = sectionName.toLowerCase();
   if (name.includes("12:01") || name.includes("noon")) {
@@ -204,7 +191,6 @@ function getSessionConfig(sectionName) {
 const cleanText = (s) => String(s ?? "").replace(/\s+/g, "");
 const numKey = (s) => cleanText(s).replace(/,/g, "");
 
-// "04:30 PM" / "4:30 PM" / "4:30pm" → "4:30 PM" (ရှေ့ ၀ ဖြတ်၊ စာလုံးကြီး၊ space တစ်ခုတည်း)
 const normTime = (s) =>
   String(s ?? "")
     .replace(/\s+/g, " ")
@@ -213,17 +199,6 @@ const normTime = (s) =>
     .replace(/(\d)(AM|PM)$/, "$1 $2")
     .replace(/^0(\d:)/, "$1");
 
-// Setlive row မှာ ဒီ badge ပါမှ ယူမည် (စာလုံးအကြီးအသေး မခွဲ)
-const SETLIVE_BADGE_RE = /2D\s*Result/i;
-
-// twod ကို ဂဏန်း ၁-၂ လုံးဖြစ်မှ ၂ လုံးအဖြစ် pad လုပ် (အလွတ်ကို "00" မဖြစ်စေရန်)
-const toTwod = (s) => {
-  const t = cleanText(s);
-  return /^\d{1,2}$/.test(t) ? t.padStart(2, "0") : "";
-};
-
-// 2D = SET ရဲ့ ဒသမနောက်ဆုံးလုံး + Value ရဲ့ ကိန်းပြည့်အပိုင်း နောက်ဆုံးလုံး
-// ဥပမာ SET 1,441.49 + Value 41,474.32 → "9" + "4" = "94"
 function calcTwod(set, val) {
   const setDecimal = numKey(set).split(".")[1];
   const valInteger = numKey(val).split(".")[0];
@@ -234,7 +209,6 @@ function calcTwod(set, val) {
   return a + b;
 }
 
-// ✅ Source တစ်ခုက ပေးတဲ့ data မှန်/မမှန် စစ်ခြင်း
 function validateResult(sourceName, d, crossCheck, warned) {
   if (!d) return false;
   if (!/^\d{2}$/.test(String(d.twod))) return false;
@@ -247,12 +221,11 @@ function validateResult(sourceName, d, crossCheck, warned) {
       warned.add(key);
       console.warn(`[Validate] ${sourceName}: twod "${d.twod}" does not match SET/Value (expected "${expected}"). set=${d.set} val=${d.val}`);
     }
-    return !crossCheck; // crossCheck ဖွင့်ထားရင် ပယ်မည်၊ မဖွင့်ရင် သတိပေးရုံသာ
+    return !crossCheck;
   }
   return true;
 }
 
-// 🥇 Primary: api.thaistock2d.com/live
 function parseThaiStock(json, todayStr, openTime) {
   const list = Array.isArray(json && json.result) ? json.result : [];
   const item = list.find(
@@ -274,118 +247,11 @@ async function fetchFromThaiStock(ctx) {
   return parseThaiStock(res.data, ctx.todayStr, ctx.openTime);
 }
 
-// 🥈 Setlive (Backup 1): setlive.myanmarnode.com/en/2d (HTML scraping)
-//
-// ယူမယ့် row = table row (<tr>) တစ်ခုချင်းစီက
-//   <td> <span>16:30:00</span> <span>2D Result</span> </td>   ← အချိန် အတိအကျ + "2D Result" badge (နှစ်ခုလုံးပါမှ)
-//   <td>SET (နောက်ဆုံးဂဏန်းကို span နဲ့ highlight လုပ်ထားနိုင်)</td>
-//   <td>Value (အတူတူ)</td>
-//   <td><span>94</span></td>
-//
-// မယူရ:
-//   - "2D Result" badge မပါတဲ့ row (ဥပမာ အချိန် 16:30:02 ပါတဲ့ row)
-//   - "04:30 PM" ပုံစံ card layout (badge မပါ)
-// Row ရဲ့ outerHTML ထဲမှာ "2D Result" ပါမှ၊ ပထမ cell ရဲ့ အချိန် span က openTime နဲ့ အတိအကျ ကိုက်မှ ယူမည်။
-function parseSetLiveHtml(html, headingText, openTime, diag = {}) {
-  const $ = cheerio.load(html);
-  const rows = $("tr").toArray();
-
-  diag.candidates = 0; // အချိန် openTime အတိအကျ ကိုက်တဲ့ row အရေအတွက်
-  diag.resultRows = 0; // "2D Result" ပါတဲ့ row အရေအတွက် (အချိန်မရွေး)
-
-  for (const tr of rows) {
-    const $tr = $(tr);
-    const hasBadge = SETLIVE_BADGE_RE.test($.html(tr));
-    if (hasBadge) diag.resultRows++;
-
-    const $tds = $tr.children("td");
-    if ($tds.length < 4) continue;
-
-    const timeMatches = $tds
-      .eq(0)
-      .find("span")
-      .toArray()
-      .some((sp) => $(sp).children().length === 0 && $(sp).text().trim() === openTime);
-    if (!timeMatches) continue;
-
-    diag.candidates++;
-    if (!hasBadge) {
-      diag.reason = `row with time ${openTime} found but no "2D Result" marker`;
-      continue;
-    }
-
-    const set = cleanText($tds.eq(1).text());
-    const val = cleanText($tds.eq(2).text());
-    const twod = toTwod($tds.eq(3).text());
-
-    if (set && val && twod) {
-      diag.mode = 'table row with "2D Result"';
-      return { set, val, twod };
-    }
-    diag.reason = `2D Result row found but incomplete (set="${set}" val="${val}" twod="${cleanText($tds.eq(3).text())}")`;
-  }
-
-  if (!diag.reason) {
-    if (!diag.resultRows) {
-      diag.reason = 'no "2D Result" marker in html';
-    } else if (!diag.candidates) {
-      diag.reason = `"2D Result" row(s) found (${diag.resultRows}) but none with time ${openTime}`;
-    } else {
-      diag.reason = "matching row found but could not be read";
-    }
-  }
-  return null;
-}
-
-async function fetchFromSetLive(ctx) {
-  const res = await axios.get(SETLIVE_URL, {
-    timeout: 5000,
-    responseType: "text",
-    headers: { "User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache" }
-  });
-
-  const html = typeof res.data === "string" ? res.data : String(res.data ?? "");
-  const diag = {};
-  const d = parseSetLiveHtml(html, ctx.headingText, ctx.openTime, diag);
-
-  ctx.slAttempt = (ctx.slAttempt || 0) + 1;
-  const t = ctx.elapsed ? (ctx.elapsed() / 1000).toFixed(1) : "?";
-  const markerCount = (html.match(/2D\s*Result/gi) || []).length;
-  const timeInHtml = html.includes(ctx.openTime);
-
-  if (!d) {
-    console.log(
-      `[SetLive] #${ctx.slAttempt} t=${t}s HTTP ${res.status}, html ${html.length} bytes, ` +
-      `"2D Result" in raw html: ${markerCount}, "${ctx.openTime}" in raw html: ${timeInHtml}, ` +
-      `rows with that time: ${diag.candidates || 0}, 2D Result rows: ${diag.resultRows || 0} → not parsed (${diag.reason})`
-    );
-    if (!ctx.slHtmlLogged) {
-      ctx.slHtmlLogged = true;
-      console.log("[SetLive] HTML head (debug):", html.slice(0, 400).replace(/\s+/g, " "));
-    }
-    return null;
-  }
-
-  console.log(
-    `[SetLive] #${ctx.slAttempt} t=${t}s HTTP ${res.status}, parsed via ${diag.mode} ` +
-    `(2D Result in raw html: ${markerCount}, rows with that time: ${diag.candidates}): ` +
-    `set=${d.set} val=${d.val} twod=${d.twod}`
-  );
-
-  // ဒီ page မှာ ရက်စွဲမပါလို့ မနေ့က data ကို ဒီနေ့ဟု မှားမယူအောင် စစ်မည်
-  if (ctx.prev && numKey(ctx.prev.set) === numKey(d.set) && numKey(ctx.prev.val) === numKey(d.val)) {
-    if (!ctx.staleLogged) {
-      ctx.staleLogged = true;
-      console.log("[SetLive] Result is identical to the previous business day. Treating as stale.");
-    }
-    return null;
-  }
-  return d;
-}
-
-// 🥉 Crazybossy (Backup 2): မူလ API - dateStr + isReference
 async function fetchFromCrazyBossy(ctx) {
-  const res = await axios.get(ctx.crazyUrl, { timeout: 5000 });
+  const res = await axios.get(ctx.crazyUrl, {
+    timeout: 5000,
+    headers: { "Cache-Control": "no-cache" }
+  });
   const resData = res && res.data;
   if (!resData) return null;
   const dataArray = Array.isArray(resData) ? resData : [resData];
@@ -407,23 +273,19 @@ async function fetchFromCrazyBossy(ctx) {
   };
 }
 
-// ✅ Source များကို အစီအစဉ်အတိုင်း စစ်မည်
-//
-// Flow (t = polling စတင်ချိန်):
-//  - Primary: စတင်ချိန်ကစပြီး ၁ စက္ကန့်တစ်ခါ poll (data ရတာနဲ့ ရပ်)
-//  - Setlive အဆင့် (က): primary ရရ မရရ ချက်ချင်းစစ်၊ ၅ စက္ကန့်တစ်ခါ retry၊ ၁၅ စက္ကန့်အထိ
-//      (primary ရပြီးသားဆိုရင် primary ရတဲ့အချိန်ကနေ ၁၅ စက္ကန့်၊ မရသေးရင် t=15s အထိ)
-//      * setlive ရရင် primary နဲ့ တိုက်၊ တူရင် primary ယူ၊ မတူရင် setlive ကို အတည်ယူ
-//      * primary မရသေးဘဲ setlive ပဲ ရရင် setlive ယူ
-//      * ၁၅ စက္ကန့်ပြည့်လို့ setlive မရဘဲ primary ရှိရင် primary ကိုပဲ ယူ
-//  - Setlive အဆင့် (ခ): ၁၅s ကျော်တဲ့အထိ primary ရော setlive ပါ မရသေးရင် t=22.5s, t=30s မှာ ၂ ကြိမ်ပဲ
-//  - Crazybossy: အထက်ပါအားလုံးမရရင် t=30s ကျော်မှ စ poll
+// ✅ Flow:
+// - Primary: နောက်ကွယ်မှာ poll လုပ်ထား (crazybossy မရမှသာ အသုံးပြုမည်)
+// - Crazybossy:
+//     အဆင့် (က) 0-15s  : 5s တစ်ခါ poll (t=0s, 5s, 10s, 15s)
+//     အဆင့် (ခ) 15-30s : t=22.5s, t=30s မှာ ၂ ကြိမ်
+//     အဆင့် (ဂ) t > 30s: 15s တစ်ခါ ၆ ကြိမ် (t=45s, 60s, 75s, 90s, 105s, 120s)
+//   * data ရတာနဲ့ crazybossy ကို အတည်ယူပြီး ရပ်မယ်
+//   * အားလုံးပြီးလို့ crazybossy မရမှ primary ကို ယူမယ်
 async function fetchBestResult(ctx) {
   const startedAt = Date.now();
   const elapsed = () => Date.now() - startedAt;
-  ctx.elapsed = elapsed; // setlive log တွေမှာ t=... ပြရန်
   const warned = new Set();
-  const state = { done: false, primary: null, primaryAt: null };
+  const state = { done: false, primary: null };
   const tStr = () => `t=${(elapsed() / 1000).toFixed(1)}s`;
 
   const finish = (r) => {
@@ -431,15 +293,14 @@ async function fetchBestResult(ctx) {
     return r;
   };
 
-  // 🥇 Primary ကို နောက်ကွယ်မှာ ဆက်တိုက် poll
+  // 🥇 Primary ကို နောက်ကွယ်မှာ poll လုပ်ထား (crazybossy မရရင် fallback သုံးဖို့)
   (async () => {
     while (!state.done && elapsed() < MAX_WAIT_MS) {
       try {
         const d = await fetchFromThaiStock(ctx);
         if (!state.done && d && validateResult("primary", d, true, warned)) {
           state.primary = { ...d, source: "primary" };
-          state.primaryAt = Date.now();
-          console.log(`[Primary] Data received at ${tStr()}:`, d);
+          console.log(`[Primary] Data received at ${tStr()} (waiting for crazybossy priority):`, d);
           return;
         }
       } catch (err) {
@@ -449,110 +310,62 @@ async function fetchBestResult(ctx) {
     }
   })();
 
-  // 🥈 Setlive scrape တစ်ကြိမ်
-  const trySetlive = async () => {
+  const tryCrazyBossy = async (label) => {
     try {
-      const d = await fetchFromSetLive(ctx);
+      const d = await fetchFromCrazyBossy(ctx);
       if (d) {
-        if (validateResult("setlive", d, true, warned)) {
-          return { ...d, source: "setlive" };
+        if (validateResult("crazybossy", d, false, warned)) {
+          console.log(`[CrazyBossy] Valid data received (${label}) at ${tStr()}:`, d);
+          return { ...d, source: "crazybossy" };
         }
-        console.log(`[SetLive] Parsed row rejected by validation: set=${d.set} val=${d.val} twod=${d.twod}`);
+        console.log(`[CrazyBossy] Rejected by validation (${label}) at ${tStr()}:`, d);
+      } else {
+        console.log(`[CrazyBossy] No matching data yet (${label}) at ${tStr()}.`);
       }
     } catch (err) {
-      console.error("[Polling Error] setlive:", err.message);
+      console.error(`[Polling Error] crazybossy (${label}):`, err.message);
     }
     return null;
   };
 
-  // Setlive data ကို primary နဲ့ တိုက်ပြီး ဆုံးဖြတ်
-  const decideWithSetlive = (sl) => {
-    if (!state.primary) {
-      console.log(`[Decide] ${tStr()} Primary not available yet. Using setlive data.`);
-      return sl;
-    }
-    if (state.primary.twod === sl.twod) {
-      console.log(`[Decide] ${tStr()} Primary and setlive match (${sl.twod}). Using primary.`);
-      return state.primary;
-    }
-    console.warn(`[Decide] ${tStr()} Mismatch! primary=${state.primary.twod} setlive=${sl.twod}. Setlive is treated as authoritative.`);
-    return sl;
+  const waitUntil = async (targetMs) => {
+    const remaining = targetMs - elapsed();
+    if (remaining > 0) await sleep(remaining);
   };
 
-  // primary ရလာတာ သို့မဟုတ် သတ်မှတ်ချိန်ရောက်တာကို စောင့်
-  const waitUntil = async (ms) => {
-    while (!state.primary && elapsed() < ms) {
-      await sleep(250);
-    }
-  };
-
-  // ── အဆင့် (က): setlive ကို ၅ စက္ကန့်တစ်ခါ retry၊ ၁၅ စက္ကန့်အထိ ──
-  while (true) {
-    const sl = await trySetlive();
-    if (sl) return finish(decideWithSetlive(sl));
-
-    const deadline = state.primaryAt
-      ? state.primaryAt + SETLIVE_WINDOW_MS
-      : startedAt + SETLIVE_WINDOW_MS;
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) break;
-    await sleep(Math.min(SETLIVE_RETRY_MS, remaining));
+  // ── အဆင့် (က): 0–15s မှာ 5s တစ်ခါ ──
+  const stageATimes = [0, 5000, 10000, 15000];
+  for (const atMs of stageATimes) {
+    await waitUntil(atMs);
+    const cb = await tryCrazyBossy(`stageA ${atMs / 1000}s`);
+    if (cb) return finish(cb);
   }
 
-  // Primary ရပြီးသား၊ setlive ၁၅ စက္ကန့်အတွင်း မရဘူး → primary ကိုပဲ ယူ
+  // ── အဆင့် (ခ): 15–30s မှာ t=22.5s နဲ့ t=30s မှာ ၂ ကြိမ် ──
+  for (const atMs of CRAZY_EXTRA_AT_MS) {
+    await waitUntil(atMs);
+    const cb = await tryCrazyBossy(`stageB ${atMs / 1000}s`);
+    if (cb) return finish(cb);
+  }
+
+  // ── အဆင့် (ဂ): t > 30s မှာ 15s တစ်ခါ ၆ ကြိမ် ──
+  for (let i = 1; i <= CRAZY_LATE_MAX_TRIES; i++) {
+    const atMs = 30000 + i * CRAZY_LATE_INTERVAL_MS; // 45s, 60s, 75s, 90s, 105s, 120s
+    await waitUntil(atMs);
+    const cb = await tryCrazyBossy(`stageC #${i}/${CRAZY_LATE_MAX_TRIES}`);
+    if (cb) return finish(cb);
+  }
+
+  // ── Crazybossy ၆ ကြိမ်လုံး မရမှ Primary ကို ယူ ──
   if (state.primary) {
-    console.log(`[Decide] ${tStr()} Setlive not available within window. Using primary.`);
+    console.log(`[Decide] ${tStr()} Crazybossy unavailable after all retries. Using primary.`);
     return finish(state.primary);
   }
 
-  // ── အဆင့် (ခ): primary ရော setlive ပါ မရသေး → t=22.5s, t=30s မှာ setlive ၂ ကြိမ်ပဲ ──
-  for (const atMs of SETLIVE_EXTRA_AT_MS) {
-    await waitUntil(atMs);
-    if (state.primary) {
-      console.log(`[Decide] ${tStr()} Primary arrived during setlive retry phase. Using primary.`);
-      return finish(state.primary);
-    }
-    console.log(`[SetLive] Extra attempt at ${tStr()}.`);
-    const sl = await trySetlive();
-    if (sl) return finish(decideWithSetlive(sl));
-  }
-
-  // ── Crazybossy (Backup 2): နောက်ဆုံး fallback ──
-  await waitUntil(CRAZY_START_MS);
-  if (state.primary) return finish(state.primary);
-
-  console.log(`[Fallback] ${tStr()} Starting crazybossy polling.`);
-  while (!state.done && elapsed() < MAX_WAIT_MS) {
-    if (state.primary) return finish(state.primary);
-    try {
-      const d = await fetchFromCrazyBossy(ctx);
-      if (d && validateResult("crazybossy", d, false, warned)) {
-        return finish({ ...d, source: "crazybossy" });
-      }
-    } catch (err) {
-      console.error("[Polling Error] crazybossy:", err.message);
-    }
-    await sleep(POLL_INTERVAL_MS);
-  }
-
+  console.error(`[Decide] ${tStr()} Both crazybossy and primary unavailable.`);
   return finish(null);
 }
 
-// မနေ့ (နောက်ဆုံးဖွင့်ရက်) ရဲ့ section data ကို Firebase history မှ ယူခြင်း (stale စစ်ရန်)
-async function getPreviousSectionData(sectionKey) {
-  try {
-    const lastDay = await getLastBusinessDay();
-    const snap = await db.collection("history").doc(lastDay).get();
-    if (!snap.exists) return null;
-    return snap.data()[sectionKey] || null;
-  } catch (err) {
-    console.error("Error reading previous section data:", err.message);
-    return null;
-  }
-}
-
-// 🚀 Noon နှင့် Evening Data များကို source ၃ ခုမှ ယူ၍ Firebase သို့ သိမ်းမည့် Function
-// return: true = အောင်မြင်, false = data မရ/သိမ်းမရ
 async function fetchAndSaveLive(apiUrl, sectionKey, sectionName) {
   console.log(`Checking holiday/weekend status for live fetch task (${sectionName})...`);
   if (await isHolidayOrWeekend()) {
@@ -560,15 +373,12 @@ async function fetchAndSaveLive(apiUrl, sectionKey, sectionName) {
     return true;
   }
 
-  const prev = await getPreviousSectionData(sectionKey);
-
   const targetTimeMs = getTargetDateTime(sectionName);
   const nowMs = Date.now();
   const delayMs = targetTimeMs - nowMs;
 
   console.log(`Target Time for ${sectionName} is set to timestamp: ${targetTimeMs}`);
 
-  // 🕒 သတ်မှတ်ချိန် မရောက်သေးရင် API လုံးဝမခေါ်ဘဲ ငြိမ်စောင့်မည်
   if (delayMs > 0) {
     console.log(`[Silent Wait] Script started early. Waiting for ${(delayMs / 1000).toFixed(1)} seconds until exact target time...`);
     await sleep(delayMs);
@@ -576,7 +386,6 @@ async function fetchAndSaveLive(apiUrl, sectionKey, sectionName) {
     console.log(`[Warning] Target time already passed or reached by ${(Math.abs(delayMs) / 1000).toFixed(1)}s. Executing immediately.`);
   }
 
-  // 📅 ဒီနေ့ရက်စွဲကို Asia/Yangon အချိန်ဇုန်အရ ယူခြင်း (ဥပမာ - "2026-11-13")
   const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Yangon' });
   const cfg = getSessionConfig(sectionName);
 
@@ -586,17 +395,15 @@ async function fetchAndSaveLive(apiUrl, sectionKey, sectionName) {
     headingText: cfg.headingText,
     openTime: cfg.openTime,
     crazyUrl: apiUrl,
-    crazyDateStr: `${todayStr} ${cfg.crazyTime}`,
-    prev,
-    staleLogged: false
+    crazyDateStr: `${todayStr} ${cfg.crazyTime}`
   };
 
-  console.log(`[Polling Started] ${sectionName}: primary (open_time ${ctx.openTime}) + setlive scrape (5s retry up to 15s), crazybossy after ${CRAZY_START_MS / 1000}s. Max wait ${MAX_WAIT_MS / 60000} min.`);
+  console.log(`[Polling Started] ${sectionName}: crazybossy priority (0-15s/5s, 22.5s/30s, then 15s x ${CRAZY_LATE_MAX_TRIES}), primary fallback.`);
 
   const result = await fetchBestResult(ctx);
 
   if (!result) {
-    console.error(`[FAILED] No valid data for ${sectionName} from any source within ${MAX_WAIT_MS / 60000} minutes. Skipping Firebase save and Worker trigger.`);
+    console.error(`[FAILED] No valid data for ${sectionName} from crazybossy or primary. Skipping Firebase save and Worker trigger.`);
     return false;
   }
 
@@ -672,4 +479,4 @@ if (require.main === module) {
   main();
 }
 
-module.exports = { calcTwod, validateResult, parseThaiStock, parseSetLiveHtml, getSessionConfig, normTime };
+module.exports = { calcTwod, validateResult, parseThaiStock, getSessionConfig, normTime };
