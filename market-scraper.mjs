@@ -5,6 +5,7 @@ const CF_NAMESPACE_ID = process.env.CF_NAMESPACE_ID;
 const CF_API_TOKEN = process.env.CF_API_TOKEN;
 const MODE = process.env.MODE || "update"; // "reset", "update", "3d" or "info"
 const SHEET_DOGET_URL = process.env.SHEET_DOGET_URL || "";
+const FORCE_UPDATE = process.env.FORCE_UPDATE === "true";
 
 const KV_BASE_URL = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${CF_NAMESPACE_ID}/values`;
 
@@ -86,14 +87,7 @@ async function reset2DData() {
 }
 
 // --- 2. Fetch 2D Data with Retry ---
-async function fetch2DData() {
-  if (await isHolidayOrWeekend()) {
-    console.log("Skipping 2D: Weekend or Public Holiday.");
-    return null;
-  }
-
-  // မွန်းလွဲ 1:55 PM (13:55) နောက်ပိုင်းမှသာ 2:00 PM ဂဏန်း ၂ လုံးကို စောင့်ယူမည်
-  const isAfternoon = getMyanmarTotalMinutes() >= 13 * 60 + 55;
+async function fetch2DData(isAfternoon) {
   const maxAttempts = 40;
   let modernInternetRaw = [];
 
@@ -169,7 +163,6 @@ async function fetchCurrencyData() {
 }
 
 // --- 4. 3D Check (MODE=3d) — တစ်ကြိမ်ပဲ စစ်၊ စောင့်ခြင်း (sleep) မရှိ ---
-// cron-job.org က 3:00 / 3:15 / 3:30 / 3:45 PM (မြန်မာစံတော်ချိန်) မှာ ခေါ်မယ်
 async function update3DOnce() {
   const todayStr = getMyanmarDate();
   const nextDrawDate = await kvGet("NEXT_3D_DRAW_DATE");
@@ -179,8 +172,7 @@ async function update3DOnce() {
   const expectedDrawRaw = existingData.three_d?.next_new_day || nextDrawDate || null;
   const expectedDrawISO = expectedDrawRaw ? parseDrawDateToISO(expectedDrawRaw) : null;
 
-  // ထွက်ရမယ့်ရက် မဟုတ်ရင် (သို့) ဒီနေ့ရလဒ် သိမ်းပြီးသားဆိုရင် ချက်ချင်း ထွက်
-  if (expectedDrawISO && expectedDrawISO !== todayStr) {
+  if (!FORCE_UPDATE && expectedDrawISO && expectedDrawISO !== todayStr) {
     console.log(`Skipping 3D: Today (${todayStr}) is not draw day (${expectedDrawISO}).`);
     return;
   }
@@ -198,7 +190,6 @@ async function update3DOnce() {
       .trim();
     const latest3D = /^\d{3}$/.test(rawLatest) ? rawLatest : null;
 
-    // <div class="mt-3 flex items-center justify-center gap-2 text-xs text-ink-muted">...<span>Dec 1, 2026</span>...</div>
     const heroDateText = $("div.mt-3.flex.items-center.justify-center.gap-2.text-xs.text-ink-muted span")
       .filter((_, el) => {
         const txt = $(el).text().trim();
@@ -231,7 +222,7 @@ async function update3DOnce() {
     const isDateMatched = Boolean(expectedDrawISO && heroDateISO && heroDateISO === expectedDrawISO);
     const hasValidLatest = Boolean(latest3D);
 
-    if (hasValidLatest && (isInitialEmpty || isDateMatched)) {
+    if (hasValidLatest && (FORCE_UPDATE || isInitialEmpty || isDateMatched)) {
       console.log(`3D Data confirmed: latest=${latest3D}, heroDate=${heroDateText}. Saving to KV.`);
 
       existingData.updated_at = new Date().toISOString();
@@ -260,9 +251,9 @@ async function update3DOnce() {
 
 // --- Market Info (SIA MARKET ANALYSIS card) ---
 const MARKET_INFO_KEY = "market_info_html";
-const MARKET_INFO_TTL = 7 * 24 * 60 * 60; // 7 ရက် (ရုံးပိတ်ရက်ရှည်မှာ card မကုန်အောင်)
-const MARKET_INFO_MAX_RETRIES = 3; // ပထမခေါ်ပြီးနောက် ထပ်ကြိုးစားမယ့် အကြိမ်
-const MARKET_INFO_RETRY_DELAY_MS = 10 * 1000; // ၁၀ စက္ကန့်ခြား
+const MARKET_INFO_TTL = 7 * 24 * 60 * 60;
+const MARKET_INFO_MAX_RETRIES = 3;
+const MARKET_INFO_RETRY_DELAY_MS = 10 * 1000;
 
 function unescapeDeep(str) {
   let out = String(str);
@@ -288,7 +279,6 @@ function unescapeDeep(str) {
   return out;
 }
 
-// Sheet response (JSON / userHtml sandbox payload / plain HTML) ထဲက card HTML ကို tag မဖယ်ဘဲ ထုတ်ယူ
 function extractCardHtml(raw) {
   let src = String(raw ?? "");
   try {
@@ -323,9 +313,14 @@ function extractCardHtml(raw) {
   return html;
 }
 
-// Sheet ကို ခေါ်ပြီး card မှန်မှ KV ထဲ ရေး။ မအောင်မြင်ရင် ၁၀ စက္ကန့်ခြား ၃ ကြိမ်အထိ ထပ်ကြိုးစား
 async function updateMarketInfo() {
   if (!SHEET_DOGET_URL) throw new Error("Missing SHEET_DOGET_URL environment variable");
+
+  const existingHtml = await kvGet(MARKET_INFO_KEY);
+  if (!FORCE_UPDATE && existingHtml && /SIA MARKET ANALYSIS/i.test(existingHtml)) {
+    console.log("market_info_html already exists in KV. Skipping Sheet fetch.");
+    return;
+  }
 
   const totalAttempts = MARKET_INFO_MAX_RETRIES + 1;
   let lastRawStart = "";
@@ -358,7 +353,6 @@ async function updateMarketInfo() {
     }
   }
 
-  // card မမှန်ရင် KV ကို မထိ (အဟောင်းကို ဆက်ထား)
   console.error(`All ${totalAttempts} attempts failed. Keeping old market_info_html.`);
   if (lastRawStart) console.error("Last raw response start:", lastRawStart);
   process.exitCode = 1;
@@ -381,23 +375,38 @@ async function main() {
     return;
   }
 
-  // update mode: 2D + Currency သာ (3D ကို MODE=3d သီးသန့် run မှာ ယူသည်)
-  console.log("Starting full update (2D + Currency)...");
-  const [twoDResult, currencyResult] = await Promise.all([
-    fetch2DData(),
-    fetchCurrencyData(),
-  ]);
+  if (!FORCE_UPDATE && (await isHolidayOrWeekend())) {
+    console.log("Skipping 2D: Weekend or Public Holiday.");
+    return;
+  }
 
   const existingRaw = await kvGet("ALL_MARKET_DATA");
   const existingData = existingRaw ? JSON.parse(existingRaw) : {};
+  const old2D = existingData.modern_internet || {
+    "09:30_AM": { modern: null, internet: null },
+    "02:00_PM": { modern: null, internet: null },
+  };
 
+  const isAfternoon = getMyanmarTotalMinutes() >= 13 * 60 + 55;
+  const morningDone = Boolean(old2D["09:30_AM"]?.modern && old2D["09:30_AM"]?.internet);
+  const afternoonDone = Boolean(old2D["02:00_PM"]?.modern && old2D["02:00_PM"]?.internet);
+  const skip2D = !FORCE_UPDATE && ((!isAfternoon && morningDone) || (isAfternoon && afternoonDone));
+
+  if (skip2D) {
+    console.log(`2D data for ${isAfternoon ? "02:00_PM" : "09:30_AM"} already exists in KV. Skipping 2D scrape.`);
+  } else {
+    console.log(`Fetching 2D data for ${isAfternoon ? "02:00_PM" : "09:30_AM"}...`);
+  }
+
+  const [twoDResult, currencyResult] = await Promise.all([
+    skip2D ? Promise.resolve(null) : fetch2DData(isAfternoon),
+    fetchCurrencyData(),
+  ]);
+
+  let changed = false;
   existingData.updated_at = new Date().toISOString();
 
   if (twoDResult) {
-    const old2D = existingData.modern_internet || {
-      "09:30_AM": { modern: null, internet: null },
-      "02:00_PM": { modern: null, internet: null },
-    };
     existingData.modern_internet = {
       "09:30_AM": {
         modern: twoDResult["09:30_AM"].modern || old2D["09:30_AM"]?.modern || null,
@@ -408,14 +417,23 @@ async function main() {
         internet: twoDResult["02:00_PM"].internet || old2D["02:00_PM"]?.internet || null,
       },
     };
+    changed = true;
   }
 
   if (currencyResult && (currencyResult.buy || currencyResult.sell)) {
-    existingData.usd = currencyResult;
+    const prevUsd = existingData.usd || {};
+    if (prevUsd.buy !== currencyResult.buy || prevUsd.sell !== currencyResult.sell) {
+      existingData.usd = currencyResult;
+      changed = true;
+    }
   }
 
-  await kvPut("ALL_MARKET_DATA", JSON.stringify(existingData));
-  console.log("All data saved to Cloudflare KV successfully!");
+  if (changed || !existingRaw) {
+    await kvPut("ALL_MARKET_DATA", JSON.stringify(existingData));
+    console.log("All data saved to Cloudflare KV successfully!");
+  } else {
+    console.log("No new 2D or currency changes. Skipping KV write.");
+  }
 }
 
 main();
