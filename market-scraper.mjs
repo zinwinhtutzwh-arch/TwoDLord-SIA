@@ -7,6 +7,10 @@ const MODE = process.env.MODE || "update"; // "reset", "update", "3d" or "info"
 const SHEET_DOGET_URL = process.env.SHEET_DOGET_URL || "";
 const FORCE_UPDATE = process.env.FORCE_UPDATE === "true";
 
+// Run တစ်ခုကို ~3 မိနစ်ဝန်းကျင် စောင့်ရန် (15s × 11 waits = 165s + fetch time)
+const TWO_D_MAX_ATTEMPTS = Number(process.env.TWO_D_MAX_ATTEMPTS || 12);
+const TWO_D_RETRY_DELAY_MS = 15000;
+
 const KV_BASE_URL = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${CF_NAMESPACE_ID}/values`;
 
 // --- Cloudflare KV Helpers ---
@@ -86,9 +90,9 @@ async function reset2DData() {
   console.log("2D Data Reset Complete.");
 }
 
-// --- 2. Fetch 2D Data with Retry ---
+// --- 2. Fetch 2D Data with Retry (~3 min max per run) ---
 async function fetch2DData(isAfternoon) {
-  const maxAttempts = 40;
+  const maxAttempts = TWO_D_MAX_ATTEMPTS;
   let modernInternetRaw = [];
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -114,13 +118,15 @@ async function fetch2DData(isAfternoon) {
         break;
       }
 
-      console.log(`Attempt ${attempt}/${maxAttempts}: 2D data not ready yet (${modernInternetRaw.join(", ")}). Waiting 15s...`);
+      console.log(
+        `Attempt ${attempt}/${maxAttempts}: 2D data not ready yet (${modernInternetRaw.join(", ")}). Waiting ${TWO_D_RETRY_DELAY_MS / 1000}s...`
+      );
     } catch (e) {
       console.error(`Attempt ${attempt} error:`, e.message);
     }
 
     if (attempt < maxAttempts) {
-      await new Promise((r) => setTimeout(r, 15000));
+      await new Promise((r) => setTimeout(r, TWO_D_RETRY_DELAY_MS));
     }
   }
 
@@ -403,33 +409,44 @@ async function main() {
     fetchCurrencyData(),
   ]);
 
+  // Save မလုပ်ခင် KV ကို ပြန်ဖတ်ပြီး merge လုပ် (overlap ဖြစ်ခဲ့ရင် overwrite လျော့စေရန်)
+  const latestRaw = await kvGet("ALL_MARKET_DATA");
+  const latestData = latestRaw ? JSON.parse(latestRaw) : existingData;
+  const latest2D = latestData.modern_internet || {
+    "09:30_AM": { modern: null, internet: null },
+    "02:00_PM": { modern: null, internet: null },
+  };
+
   let changed = false;
-  existingData.updated_at = new Date().toISOString();
 
   if (twoDResult) {
-    existingData.modern_internet = {
+    const merged2D = {
       "09:30_AM": {
-        modern: twoDResult["09:30_AM"].modern || old2D["09:30_AM"]?.modern || null,
-        internet: twoDResult["09:30_AM"].internet || old2D["09:30_AM"]?.internet || null,
+        modern: twoDResult["09:30_AM"].modern || latest2D["09:30_AM"]?.modern || null,
+        internet: twoDResult["09:30_AM"].internet || latest2D["09:30_AM"]?.internet || null,
       },
       "02:00_PM": {
-        modern: twoDResult["02:00_PM"].modern || old2D["02:00_PM"]?.modern || null,
-        internet: twoDResult["02:00_PM"].internet || old2D["02:00_PM"]?.internet || null,
+        modern: twoDResult["02:00_PM"].modern || latest2D["02:00_PM"]?.modern || null,
+        internet: twoDResult["02:00_PM"].internet || latest2D["02:00_PM"]?.internet || null,
       },
     };
-    changed = true;
-  }
-
-  if (currencyResult && (currencyResult.buy || currencyResult.sell)) {
-    const prevUsd = existingData.usd || {};
-    if (prevUsd.buy !== currencyResult.buy || prevUsd.sell !== currencyResult.sell) {
-      existingData.usd = currencyResult;
+    if (JSON.stringify(merged2D) !== JSON.stringify(latest2D)) {
+      latestData.modern_internet = merged2D;
       changed = true;
     }
   }
 
-  if (changed || !existingRaw) {
-    await kvPut("ALL_MARKET_DATA", JSON.stringify(existingData));
+  if (currencyResult && (currencyResult.buy || currencyResult.sell)) {
+    const prevUsd = latestData.usd || {};
+    if (prevUsd.buy !== currencyResult.buy || prevUsd.sell !== currencyResult.sell) {
+      latestData.usd = currencyResult;
+      changed = true;
+    }
+  }
+
+  if (changed || !latestRaw) {
+    latestData.updated_at = new Date().toISOString();
+    await kvPut("ALL_MARKET_DATA", JSON.stringify(latestData));
     console.log("All data saved to Cloudflare KV successfully!");
   } else {
     console.log("No new 2D or currency changes. Skipping KV write.");
