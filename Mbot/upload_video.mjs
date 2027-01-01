@@ -17,7 +17,7 @@ const FIXED_DESCRIPTION = [
 ].join("\n");
 const VIDEO_TAGS = ["update", "news"];
 const CATEGORY_ID = "22"; // People & Blogs
-const PRIVACY_STATUS = "private"; // "private" | "unlisted" | "public"
+const PRIVACY_STATUS = "public"; // "private" | "unlisted" | "public"
 
 if (!fs.existsSync(VIDEO_FILE_PATH)) {
   console.error("Video file not found:", VIDEO_FILE_PATH);
