@@ -299,16 +299,20 @@ def render_base_canvas(iso_date: str, out_path: str):
     img = Image.new("RGB", (WIDTH, HEIGHT), (10, 15, 30))
     draw = ImageDraw.Draw(img)
 
-    # Top-left brand + date header (stops before telegram dock)
+    # Top-left brand header only (no date overlap)
     draw.rounded_rectangle([48, 36, 1252, 180], radius=28, fill=(23, 37, 84), outline=(59, 130, 246), width=5)
     draw.text((84, 108), "2DLORD SIA  •  MARKET ANALYSIS", font=load_font(52), fill=(250, 204, 21), anchor="lm")
-    if iso_date:
-        draw.text((1220, 108), iso_date, font=load_font(42), fill=(147, 197, 253), anchor="rm")
 
-    # Main stage (L-shaped clearance around top-right Telegram dock)
-    draw.rounded_rectangle([48, 208, 1252, 1032], radius=44, fill=(17, 24, 39), outline=(37, 99, 235), width=6)
-    draw.rounded_rectangle([1252, 368, 1872, 1032], radius=44, fill=(17, 24, 39), outline=(37, 99, 235), width=6)
-    draw.rectangle([1210, 368, 1295, 1026], fill=(17, 24, 39))
+    # Main stage (L-shaped clearance around top-right Telegram dock, with bottom clearance for date pill)
+    draw.rounded_rectangle([48, 208, 1252, 1012], radius=44, fill=(17, 24, 39), outline=(37, 99, 235), width=6)
+    draw.rounded_rectangle([1252, 368, 1872, 1012], radius=44, fill=(17, 24, 39), outline=(37, 99, 235), width=6)
+    draw.rectangle([1210, 368, 1295, 1006], fill=(17, 24, 39))
+
+    # Bottom-right date pill in the empty footer space
+    if iso_date:
+        bx0, by0, bx1, by1 = 1540, 1020, 1872, 1072
+        draw.rounded_rectangle([bx0, by0, bx1, by1], radius=22, fill=(23, 37, 84), outline=(59, 130, 246), width=4)
+        draw_centered(draw, iso_date, (bx0 + bx1) / 2, (by0 + by1) / 2, bx1 - bx0 - 24, by1 - by0 - 10, 34, (147, 197, 253))
 
     draw_fixed_telegram_corner(img, draw)
     img.save(out_path)
