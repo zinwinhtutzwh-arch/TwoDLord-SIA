@@ -1,7 +1,8 @@
 // Selection.js — All-in-one ESM module + CLI runner
 // Pass A/B/C with brakeSet mod-10 check, Rule 4 reorder,
 // exact dedupe & reverse-pair selection (NO hardcoded count limit)
-// Enforces strictly ONE Telegram send per MMT day (unless FORCE_SEND=1)
+// Enforces strictly ONE Telegram send per MMT day (unless FORCE_SEND=1 on workdays)
+// Blocks weekends (Sat/Sun) and ACTIVE holidays unconditionally
 
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -9,6 +10,7 @@ import path from "node:path";
 const DEFAULT_DATA_URL =
   "https://data-sia-result.zinwinhtut-zwh.workers.dev/app";
 const DEFAULT_STATE_FILE = "state/sent_slots_extra.json";
+const DEFAULT_HOLIDAYS_FILE = "state/holidays_cache.json";
 
 function parseDigits(raw = "") {
   const digits = (String(raw).match(/\d/g) || []).map(Number);
@@ -221,18 +223,86 @@ export function getMmtContext(nowMs = Date.now()) {
   const mmtDate = new Date(nowMs + 6.5 * 60 * 60 * 1000);
   return {
     isoDate: mmtDate.toISOString().slice(0, 10),
-    day: mmtDate.getUTCDay(),
+    day: mmtDate.getUTCDay(), // 0 = Sun, 6 = Sat
     hour: mmtDate.getUTCHours(),
     minute: mmtDate.getUTCMinutes(),
   };
 }
 
-export function isMmtHoliday(
-  isoDate,
-  extraHolidaysEnv = process.env.MMT_HOLIDAYS || ""
-) {
-  const holidays = new Set(
+export function extractHolidayDates(records) {
+  if (!Array.isArray(records)) return [];
+  const dates = [];
+  for (const item of records) {
+    if (!item || typeof item !== "object") continue;
+    if (item.status && String(item.status).toUpperCase() !== "ACTIVE") continue;
+    const raw = String(item.date || "");
+    const m = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (m) dates.push(m[1]);
+  }
+  return [...new Set(dates)];
+}
+
+async function readJsonSafe(filePath) {
+  try {
+    return JSON.parse(await fs.readFile(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+async function writeJsonSafe(filePath, data) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, JSON.stringify(data, null, 2), "utf8");
+}
+
+export async function loadHolidaySet({
+  holidaysFile = path.resolve(
+    process.cwd(),
+    process.env.SIA_HOLIDAYS_FILE || DEFAULT_HOLIDAYS_FILE
+  ),
+  holidaysApiUrl = process.env.HOLIDAYS_API_URL || "",
+  extraHolidaysEnv = process.env.MMT_HOLIDAYS || "",
+} = {}) {
+  const holidaySet = new Set(
     String(extraHolidaysEnv)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+
+  // 1. Load cached API holidays if available
+  const cached = await readJsonSafe(holidaysFile);
+  for (const d of extractHolidayDates(cached?.records ?? cached)) {
+    holidaySet.add(d);
+  }
+
+  // 2. Refresh from Holidays API if configured
+  if (holidaysApiUrl) {
+    try {
+      const res = await fetch(holidaysApiUrl, { cache: "no-store" });
+      if (res.ok) {
+        const records = await res.json();
+        const apiDates = extractHolidayDates(records);
+        for (const d of apiDates) holidaySet.add(d);
+        await writeJsonSafe(holidaysFile, {
+          syncedAt: new Date().toISOString(),
+          records,
+        });
+      }
+    } catch (err) {
+      console.warn(`Holidays API fetch failed, using cache/env: ${err.message}`);
+    }
+  }
+
+  return holidaySet;
+}
+
+export function isMmtHoliday(isoDate, holidaySetOrEnv = process.env.MMT_HOLIDAYS || "") {
+  if (holidaySetOrEnv instanceof Set) {
+    return holidaySetOrEnv.has(isoDate);
+  }
+  const holidays = new Set(
+    String(holidaySetOrEnv)
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean)
@@ -241,21 +311,19 @@ export function isMmtHoliday(
 }
 
 async function readState(stateFile) {
-  try {
-    const parsed = JSON.parse(await fs.readFile(stateFile, "utf8"));
-    return {
-      lastSentKey: parsed.lastSentKey || null,
-      lastSentDate: parsed.lastSentDate || null,
-      history: Array.isArray(parsed.history) ? parsed.history : [],
-    };
-  } catch {
+  const parsed = await readJsonSafe(stateFile);
+  if (!parsed) {
     return { lastSentKey: null, lastSentDate: null, history: [] };
   }
+  return {
+    lastSentKey: parsed.lastSentKey || null,
+    lastSentDate: parsed.lastSentDate || null,
+    history: Array.isArray(parsed.history) ? parsed.history : [],
+  };
 }
 
 async function writeState(stateFile, state) {
-  await fs.mkdir(path.dirname(stateFile), { recursive: true });
-  await fs.writeFile(stateFile, JSON.stringify(state, null, 2), "utf8");
+  await writeJsonSafe(stateFile, state);
 }
 
 async function sendTelegram(botToken, chatId, text) {
@@ -275,12 +343,16 @@ async function sendTelegram(botToken, chatId, text) {
 
 export async function runSiaExtraNotifier() {
   const mmt = getMmtContext();
+
+  // Hard block on weekends (never bypassed by FORCE_SEND)
   if (mmt.day === 0 || mmt.day === 6) {
     console.log(`Weekend in MMT (${mmt.isoDate}). Skipping.`);
     return;
   }
 
-  if (isMmtHoliday(mmt.isoDate)) {
+  // Hard block on holidays (never bypassed by FORCE_SEND)
+  const holidaySet = await loadHolidaySet();
+  if (isMmtHoliday(mmt.isoDate, holidaySet)) {
     console.log(`Holiday in MMT (${mmt.isoDate}). Skipping.`);
     return;
   }
