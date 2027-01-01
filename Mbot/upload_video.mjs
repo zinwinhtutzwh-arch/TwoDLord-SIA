@@ -11,7 +11,7 @@ const REFRESH_TOKEN = process.env.YT_REFRESH_TOKEN || "YOUR_REFRESH_TOKEN";
 const VIDEO_FILE_PATH = path.resolve("./sia_single_screen_yt.mp4");
 const VIDEO_TITLE = "Daily Update";
 const FIXED_DESCRIPTION = [
-  "https://t.me/Lordfy_DataScience 2DLord SIA ခန့်မှန်းချက်လာပါပီ။ #2D3D #2Dlive #2Dresult #နေ့တိုက် #2d #3d #2d3d #ပေါက်ပီ #2d5d #2dlive #3d #2dmyanmar #2DLord #2d3dmyanmar #2dတွက်နည်း #2dformula #2dthai #၂လုံး #၂လုံးထီ #2dထွက်ဂဏန်း #2dresult #2dresulttoday #2dtoday #ဝမ်းချိန်း #နေ့တိုက် #၂လုံး #နှစ်လုံး #2dအလွယ်တွက်နည်း #အလွယ်ကူဆုံး2dတွက်နည်း #2d3dthailottery",
+  "https://t.me/Lordfy_DataScience 2DLord SIA ခန့်မှန်းချက်လာပါပီ။ Disclaimer: For entertainment and educational purposes only. We do not recommend gambling, betting, or any related activities. Market figures and statistical analysis shown are for informational reference only. #2D3D #2Dlive #2Dresult #နေ့တိုက် #2d #3d #2d3d #ပေါက်ပီ #2d5d #2dlive #3d #2dmyanmar #2DLord #2d3dmyanmar #2dတွက်နည်း #2dformula #2dthai #၂လုံး #၂လုံးထီ #2dထွက်ဂဏန်း #2dresult #2dresulttoday #2dtoday #ဝမ်းချိန်း #နေ့တိုက် #၂လုံး #နှစ်လုံး #2dအလွယ်တွက်နည်း #အလွယ်ကူဆုံး2dတွက်နည်း #2d3dthailottery",
   "",
   "Follow for more updates.",
 ].join("\n");
