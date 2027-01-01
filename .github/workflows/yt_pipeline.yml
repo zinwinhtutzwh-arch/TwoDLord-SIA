@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       force_run:
-        description: "Force run even on weekend or holiday"
+        description: "Force run even on weekend or holiday (true/false)"
         required: false
         default: "false"
         type: string
@@ -22,11 +22,12 @@ jobs:
     outputs:
       should_run: ${{ steps.guard.outputs.should_run }}
     steps:
-      - name: Check weekend & holiday API
+      - name: Check weekend & holiday API (fail-closed)
         id: guard
         shell: python
         env:
           FORCE_RUN: ${{ inputs.force_run || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           import json, os, re, urllib.request
           from datetime import datetime, timezone, timedelta
@@ -38,44 +39,76 @@ jobs:
 
           mmt_date = now_mmt.strftime("%Y-%m-%d")
           bkk_date = now_bkk.strftime("%Y-%m-%d")
-          force_run = os.environ.get("FORCE_RUN", "false").lower() == "true"
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          force_run = (
+              event_name == "workflow_dispatch"
+              and os.environ.get("FORCE_RUN", "false").strip().lower() == "true"
+          )
+
+          def set_output(val: bool):
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write(f"should_run={'true' if val else 'false'}\n")
 
           if not force_run and (now_mmt.weekday() >= 5 or now_bkk.weekday() >= 5):
               print(f"Skip: weekend (MMT={mmt_date}, BKK={bkk_date}).")
-              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-                  f.write("should_run=false\n")
+              set_output(False)
               raise SystemExit(0)
 
           url = "https://api.lucky2d.com/api/holiday/GetHolidayList"
           holidays = set()
+
+          def add_date_from_str(val: str):
+              m1 = re.search(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b", val)
+              if m1:
+                  holidays.add(f"{m1[1]}-{int(m1[2]):02d}-{int(m1[3]):02d}")
+              m2 = re.search(r"\b(\d{2})[-/](\d{2})[-/](\d{4})\b", val)
+              if m2:
+                  holidays.add(f"{m2[3]}-{int(m2[2]):02d}-{int(m2[1]):02d}")
+
           try:
-              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "User-Agent": "Mozilla/5.0",
+                      "Accept": "application/json",
+                  },
+              )
               with urllib.request.urlopen(req, timeout=20) as resp:
+                  status_code = getattr(resp, "status", 200)
                   raw = resp.read().decode("utf-8", errors="ignore")
+              if status_code != 200:
+                  raise RuntimeError(f"HTTP {status_code}")
 
-              def collect_dates(obj):
-                  if isinstance(obj, dict):
-                      for v in obj.values():
-                          collect_dates(v)
-                  elif isinstance(obj, list):
-                      for v in obj:
-                          collect_dates(v)
-                  elif isinstance(obj, str):
-                      for m in re.findall(r"\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b", obj):
-                          holidays.add(f"{m[0]}-{int(m[1]):02d}-{int(m[2]):02d}")
+              data = json.loads(raw)
+              if not isinstance(data, list) or len(data) == 0:
+                  raise ValueError("Holiday API returned empty or non-list payload")
 
-              collect_dates(json.loads(raw))
+              for item in data:
+                  if not isinstance(item, dict):
+                      continue
+                  status = str(item.get("status", "")).strip().upper()
+                  if status and status != "ACTIVE":
+                      continue
+                  for field in ("date", "date_Str"):
+                      val = item.get(field)
+                      if isinstance(val, str):
+                          add_date_from_str(val)
+
+              if not holidays:
+                  raise ValueError("No valid holiday dates parsed from API response")
           except Exception as exc:
-              print(f"Warning: holiday API check failed ({exc}), proceeding.")
+              print(f"Fail-closed: holiday API check failed ({exc}).")
+              if not force_run:
+                  set_output(False)
+                  raise SystemExit(0)
 
           if not force_run and (mmt_date in holidays or bkk_date in holidays):
               print(f"Skip: holiday in GetHolidayList (MMT={mmt_date}, BKK={bkk_date}).")
-              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-                  f.write("should_run=false\n")
+              set_output(False)
           else:
               print(f"Run: trading day (MMT={mmt_date}, BKK={bkk_date}).")
-              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-                  f.write("should_run=true\n")
+              set_output(True)
 
   build-and-upload:
     needs: check-market-day
