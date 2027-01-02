@@ -12,6 +12,9 @@ const FORCE_UPDATE = process.env.FORCE_UPDATE === "true";
 const TWO_D_MAX_ATTEMPTS = Number(process.env.TWO_D_MAX_ATTEMPTS || 12);
 const TWO_D_RETRY_DELAY_MS = 15000;
 
+const LUCKY_3D_API_URL =
+  "https://api.lucky2d.com/api/result/GetList3dResult?searchKey=&pageNumber=1&rowsOfPage=40";
+
 const KV_BASE_URL = `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/storage/kv/namespaces/${CF_NAMESPACE_ID}/values`;
 
 // --- Cloudflare KV Helpers ---
@@ -169,7 +172,7 @@ async function fetchCurrencyData() {
   }
 }
 
-// --- 4. 3D Check (MODE=3d) — တစ်ကြိမ်ပဲ စစ်၊ စောင့်ခြင်း (sleep) မရှိ ---
+// --- 4. 3D Check (MODE=3d) using Lucky2D API (next_new_day unchanged) ---
 async function update3DOnce() {
   const todayStr = getMyanmarDate();
   const nextDrawDate = await kvGet("NEXT_3D_DRAW_DATE");
@@ -185,70 +188,79 @@ async function update3DOnce() {
   }
 
   try {
-    const res = await fetch("https://setlive.myanmarnode.com/en/3d", {
-      headers: { "User-Agent": "Mozilla/5.0" },
-    });
-    const html = await res.text();
-    const $ = cheerio.load(html);
-
-    const rawLatest = $("p.mt-2.font-mono.text-7xl.leading-none.font-black.tracking-normal.text-ink")
-      .first()
-      .text()
-      .trim();
-    const latest3D = /^\d{3}$/.test(rawLatest) ? rawLatest : null;
-
-    const heroDateText = $("div.mt-3.flex.items-center.justify-center.gap-2.text-xs.text-ink-muted span")
-      .filter((_, el) => {
-        const txt = $(el).text().trim();
-        return Boolean(txt) && txt !== "·";
-      })
-      .first()
-      .text()
-      .trim() || null;
-    const heroDateISO = heroDateText ? parseDrawDateToISO(heroDateText) : null;
-
-    const history3D = [];
-    $('a[href^="/en/3d/20"]').each((_, el) => {
-      const href = $(el).attr("href") || "";
-      const isoDate = href.replace("/en/3d/", "").trim();
-      const date = $(el).find("p.text-sm.font-bold").text().trim();
-      const prize1st = $(el).find("p.font-mono.text-xs").text().trim().replace("1st Prize ", "");
-      const threeD = $(el).find("span.font-mono.text-lg").text().trim();
-      history3D.push({ isoDate, date, prize1st, threeD });
+    const res = await fetch(LUCKY_3D_API_URL, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        Accept: "application/json",
+      },
     });
 
-    const match = html.match(/Next draw\s*·\s*([A-Za-z]+\s+\d{1,2},\s+\d{4})/);
-    const cleanNextDraw = match && match[1] ? match[1].trim() : null;
-    const nextDrawISO = cleanNextDraw ? parseDrawDateToISO(cleanNextDraw) : null;
-
-    if (!nextDrawDate && nextDrawISO) {
-      await kvPut("NEXT_3D_DRAW_DATE", nextDrawISO);
+    if (!res.ok) {
+      throw new Error(`Lucky2D 3D API HTTP ${res.status}`);
     }
 
-    const isInitialEmpty = !existingData.three_d || !existingData.three_d.next_new_day;
-    const isDateMatched = Boolean(expectedDrawISO && heroDateISO && heroDateISO === expectedDrawISO);
-    const hasValidLatest = Boolean(latest3D);
+    const json = await res.json();
+    const rawResults = Array.isArray(json?.results) ? json.results : [];
 
-    if (hasValidLatest && (FORCE_UPDATE || isInitialEmpty || isDateMatched)) {
-      console.log(`3D Data confirmed: latest=${latest3D}, heroDate=${heroDateText}. Saving to KV.`);
+    const history3D = rawResults
+      .map((item) => {
+        const threeD = String(item?.number ?? "").trim();
+        const isoDate = item?.for_date_time
+          ? String(item.for_date_time).split("T")[0]
+          : "";
+        const date = String(item?.for_date_time_Str ?? isoDate).trim();
+        return {
+          id: item?.id ?? null,
+          isoDate,
+          date,
+          prize1st: "",
+          threeD,
+        };
+      })
+      .filter((row) => /^\d{3}$/.test(row.threeD))
+      .sort((a, b) => (b.isoDate || "").localeCompare(a.isoDate || ""));
+
+    if (history3D.length === 0) {
+      console.log("3D API returned no valid results. Keeping old data.");
+      return;
+    }
+
+    const latestEntry = history3D[0];
+    const latest3D = latestEntry.threeD;
+    const heroDateISO = latestEntry.isoDate || null;
+
+    const prevLatest3D = existingData.three_d?.latest || null;
+    const prevTopDate = existingData.three_d?.history?.[0]?.isoDate || null;
+
+    const isInitialEmpty = !prevLatest3D;
+    const isDateMatched = Boolean(
+      expectedDrawISO && heroDateISO && heroDateISO === expectedDrawISO
+    );
+    const hasNewResult = Boolean(
+      (heroDateISO && prevTopDate && heroDateISO > prevTopDate) ||
+        (prevLatest3D && latest3D !== prevLatest3D)
+    );
+
+    if (FORCE_UPDATE || isInitialEmpty || isDateMatched || hasNewResult) {
+      console.log(
+        `3D confirmed from Lucky2D: latest=${latest3D}, date=${heroDateISO} (id=${latestEntry.id}). Saving to KV.`
+      );
 
       existingData.updated_at = new Date().toISOString();
       existingData.three_d = {
-        next_new_day: cleanNextDraw,
+        next_new_day: existingData.three_d?.next_new_day || null,
         latest: latest3D,
+        latest_date: heroDateISO,
         history: history3D,
       };
-      await kvPut("ALL_MARKET_DATA", JSON.stringify(existingData));
 
-      if (nextDrawISO && nextDrawISO !== todayStr) {
-        await kvPut("NEXT_3D_DRAW_DATE", nextDrawISO);
-      }
+      await kvPut("ALL_MARKET_DATA", JSON.stringify(existingData));
       console.log("3D saved to Cloudflare KV successfully!");
       return;
     }
 
     console.log(
-      `3D not confirmed yet (latest=${latest3D || "N/A"}, heroDate=${heroDateText || "N/A"}, expected=${expectedDrawRaw || "N/A"}). Keeping old data.`
+      `3D not updated yet (latest=${latest3D}, date=${heroDateISO || "N/A"}, expected=${expectedDrawRaw || "N/A"}). Keeping old data.`
     );
   } catch (e) {
     console.error("3D check error:", e.message);
